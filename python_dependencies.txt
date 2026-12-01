@@ -1,0 +1,5 @@
+numpy>=1.23.0
+scipy>=1.9.0
+Pillow>=9.2.0
+trimesh>=3.15.0
+pytest>=7.0.0
