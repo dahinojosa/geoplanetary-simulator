@@ -1,0 +1,3049 @@
+#!/usr/bin/env python3
+"""
+Procedural Planet Generator — TUI Edition
+==========================================
+
+Generates realistic procedural planets with plate tectonics, hydrology,
+biomes, and mineral resources, then renders a suite of output maps.
+
+Interactive usage (TUI):
+    python planet.py
+
+Non-interactive usage (CLI):
+    python planet.py --quick                     # tiny/fast preset
+    python planet.py --preset medium             # a named preset
+    python planet.py -W 2000 -H 1000 --seed 42 --land-fraction 0.4
+    python planet.py --projection mercator --graticule 30
+    python planet.py --projection mollweide --output-latlon
+    python planet.py --land-mask --ocean-mask
+    python planet.py --list-projections
+    python planet.py --config my_planet.json --yes
+    python planet.py --list-presets
+    python planet.py --write-default-config      # dump default cfg to stdout
+    python planet.py --no-color                  # disable ANSI colors
+    python planet.py --seed 42 --age -120        # the same seed 120 Myr ago
+    python planet.py --seed 42 --timelapse 12 --age-step 40   # 12 frames + GIF
+    python planet.py --climate-passes 10         # tighter climate convergence
+    python planet.py --no-fauna                  # skip tameable animals
+
+The interactive TUI is entered automatically when the script is run with
+no arguments from a TTY. Any arguments, or a non-TTY stdin, fall through
+to the CLI path so this is safe to use from scripts and CI.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import random
+from contextlib import contextmanager
+from dataclasses import dataclass, asdict, fields
+from typing import Optional, List, Dict, Any
+
+import numpy as np
+from PIL import Image, ImageFilter
+from collections import deque
+from scipy.ndimage import gaussian_filter
+
+try:
+    import trimesh
+    _HAVE_TRIMESH = True
+except ImportError:          # only needed for --glb; checked up-front in generate_planet
+    trimesh = None
+    _HAVE_TRIMESH = False
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# ANSI COLOR / TTY HELPERS
+# ═══════════════════════════════════════════════════════════════════════
+
+class Color:
+    """ANSI codes that auto-disable when piped or when NO_COLOR is set."""
+    _enabled = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+    RESET   = "\033[0m"
+    BOLD    = "\033[1m"
+    DIM     = "\033[2m"
+    RED     = "\033[31m"
+    GREEN   = "\033[32m"
+    YELLOW  = "\033[33m"
+    BLUE    = "\033[34m"
+    MAGENTA = "\033[35m"
+    CYAN    = "\033[36m"
+    WHITE   = "\033[37m"
+    GREY    = "\033[90m"
+    BR_CYAN = "\033[96m"
+
+    @classmethod
+    def disable(cls):
+        cls._enabled = False
+
+
+def c(text, *codes):
+    if not Color._enabled:
+        return str(text)
+    return "".join(codes) + str(text) + Color.RESET
+
+
+def hr(char="─", width=66):
+    return c(char * width, Color.GREY)
+
+
+def clear_screen():
+    if sys.stdout.isatty():
+        os.system("cls" if os.name == "nt" else "clear")
+
+
+def is_interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# CONFIGURATION
+# ═══════════════════════════════════════════════════════════════════════
+
+PRESETS: Dict[str, Dict[str, Any]] = {
+    "tiny":   {"W":  400, "H":  200, "num_plates":  8,
+               "description": "Blazing fast — good for testing settings"},
+    "quick":  {"W":  700, "H":  350, "num_plates": 10,
+               "description": "Under a second — great for iteration"},
+    "small":  {"W": 1000, "H":  500, "num_plates": 10,
+               "description": "Rough draft quality"},
+    "medium": {"W": 1400, "H":  700, "num_plates": 12,
+               "description": "Default — balanced quality/speed"},
+    "large":  {"W": 2000, "H": 1000, "num_plates": 14,
+               "description": "Detailed — a few seconds"},
+    "huge":   {"W": 2800, "H": 1400, "num_plates": 16,
+               "description": "High quality — more memory"},
+    "epic":   {"W": 3840, "H": 1920, "num_plates": 20,
+               "description": "Print-worthy — lots of RAM/time"},
+}
+
+
+@dataclass
+class PlanetConfig:
+    """All user-facing parameters. Everything else is a tuning constant."""
+    W: int = 1400
+    H: int = 700
+    seed: Optional[int] = None          # None → random
+    num_plates: int = 12
+    tilt_deg: float = 23.0
+    season: str = "equinox"             # equinox | summer_solstice | winter_solstice
+    land_fraction: float = 0.30
+    output_prefix: str = "planet"
+    gen_polished: bool = True           # render the legend/scale-bar map
+    gen_resources: bool = True          # compute + render mineral deposits
+    show_progress: bool = True
+    # ── projection options ──
+    projection: str = "equirectangular"
+    graticule_deg: float = 0.0          # 0 = off, otherwise degrees between lines
+    output_latlon: bool = False
+    ortho_center_lat: float = 20.0
+    ortho_center_lon: float = 0.0
+    # ── mask outputs ──
+    output_land_mask: bool = False
+    output_ocean_mask: bool = False
+    # ── 3D export ──
+    output_glb: bool = False
+    glb_lon_segments: int = 360
+    glb_lat_segments: int = 180
+    glb_relief_scale: float = 0.045   # peak terrain relief as a fraction of the sphere radius
+    # ── climate solver ──
+    climate_passes: int = 5             # coupled temperature/wind/current iterations (more = better converged, slower)
+    # ── geologic time (see geotime.py) ──
+    geo_age_myr: Optional[float] = None # None = off; else planet age in Myr relative to this seed's present (negative = past)
+    timelapse_frames: int = 0           # >0: render this many frames stepping through geologic time, plus a GIF
+    timelapse_step_myr: float = 50.0    # Myr between time-lapse frames
+    # ── tameable animals (see fauna.py) ──
+    gen_fauna: bool = True              # seed domesticable species at biome-suited founding sites
+    # ── geopolitical agent-based layer (see geopolitics.py) ──
+    enable_geopolitics: bool = False
+    geo_num_provinces: int = 220
+    geo_num_polities: int = 16
+    geo_sim_years: int = 900
+    geo_years_per_turn: int = 15
+
+    def resolved_seed(self) -> int:
+        return random.randint(0, 2**32 - 1) if self.seed is None else int(self.seed)
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "PlanetConfig":
+        valid = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in valid})
+
+    def summary_lines(self) -> List[str]:
+        seed_disp = "(random)" if self.seed is None else str(self.seed)
+        gr_disp = "off" if self.graticule_deg <= 0 else f"every {self.graticule_deg:g}\u00b0"
+        mask_disp = []
+        if self.output_land_mask:  mask_disp.append("land")
+        if self.output_ocean_mask: mask_disp.append("ocean")
+        mask_str = ", ".join(mask_disp) if mask_disp else "no"
+        lines = [
+            f"  {'Resolution':<18} {self.W} x {self.H}",
+            f"  {'Seed':<18} {seed_disp}",
+            f"  {'Tectonic plates':<18} {self.num_plates}",
+            f"  {'Axial tilt':<18} {self.tilt_deg:g}\u00b0",
+            f"  {'Season':<18} {self.season}",
+            f"  {'Land fraction':<18} {self.land_fraction*100:.0f}%",
+            f"  {'Climate passes':<18} {self.climate_passes}",
+            f"  {'Geologic time':<18} " + (
+                "off" if self.geo_age_myr is None and self.timelapse_frames <= 0 else
+                (f"age {self.geo_age_myr or 0:g} Myr" if self.timelapse_frames <= 0 else
+                 f"time-lapse: {self.timelapse_frames} frames from {self.geo_age_myr or 0:g} Myr, "
+                 f"step {self.timelapse_step_myr:g} Myr")),
+            f"  {'Tameable animals':<18} {'yes' if self.gen_fauna else 'no'}",
+            f"  {'Output prefix':<18} {self.output_prefix}",
+            f"  {'Projection':<18} {self.projection}",
+            f"  {'Graticule':<18} {gr_disp}",
+            f"  {'Mask outputs':<18} {mask_str}",
+            f"  {'Lat/lon .npz':<18} {'yes' if self.output_latlon else 'no'}",
+        ]
+        if self.projection == "orthographic":
+            lines.append(f"  {'Ortho center':<18} "
+                         f"{self.ortho_center_lat:g}\u00b0, "
+                         f"{self.ortho_center_lon:g}\u00b0")
+        lines += [
+            f"  {'Polished map':<18} {'yes' if self.gen_polished else 'no'}",
+            f"  {'Mineral resources':<18} {'yes' if self.gen_resources else 'no'}",
+            f"  {'GLB export':<18} "
+            f"{('yes (' + str(self.glb_lon_segments) + 'x' + str(self.glb_lat_segments) + ' segments)')if self.output_glb else 'no'}",
+            f"  {'Geopolitics':<18} "
+            f"{(str(self.geo_num_provinces) + ' provinces, ' + str(self.geo_num_polities) + ' polities, ' + str(self.geo_sim_years) + ' yrs') if self.enable_geopolitics else 'no'}",
+        ]
+        return lines
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# PROGRESS REPORTER
+# ═══════════════════════════════════════════════════════════════════════
+
+class Progress:
+    """Prints an aligned, timestamped stage-by-stage progress log."""
+
+    # Full expected stage list, so we can show "N/total" honestly.
+    STAGES = [
+        "Spherical grid",
+        "Tectonic plates",
+        "Boundary stress",
+        "Geologic history",
+        "Volcanism & hotspots",
+        "Continental noise",
+        "Altitude assembly",
+        "Thermal erosion",
+        "Insolation",
+        "Climate solve (coupled)",
+        "Temperature (lapse)",
+        "Precipitation",
+        "Flow routing",
+        "Lakes",
+        "Hydraulic erosion",
+        "Biomes",
+        "Render outputs",
+        "GLB export",
+        "Mineral resources",
+        "Resource overlay",
+        "Tameable fauna",
+        "Geopolitics: provinces",
+        "Geopolitics: simulation",
+        "Geopolitics: render",
+        "Reprojection",
+        "Lat/lon grid",
+        "Polished map",
+    ]
+
+    def __init__(self, enabled: bool = True, extra_stages: Optional[List[str]] = None):
+        self.enabled = enabled
+        self.stages: List[str] = list(self.STAGES)
+        if extra_stages:
+            self.stages.extend(extra_stages)
+        self.total = len(self.stages)
+        self.n = 0
+        self.t_start = time.time()
+        self.timings: List[tuple] = []
+        self._skipped = 0
+
+    @contextmanager
+    def stage(self, name: str):
+        self.n += 1
+        t0 = time.time()
+        if self.enabled:
+            prefix = f"[{self.n:2d}/{self.total}]"
+            print(f"  {c(prefix, Color.GREY)} {name:<24}", end="", flush=True)
+        try:
+            yield
+        finally:
+            dt = time.time() - t0
+            self.timings.append((name, dt))
+            if self.enabled:
+                print(f" {c(f'{dt:>7.2f}s', Color.GREY)}")
+
+    def skip(self):
+        """Manually advance the counter (for optional stages we didn't run)."""
+        self.n += 1
+
+    def finish(self) -> float:
+        dt = time.time() - self.t_start
+        if self.enabled:
+            print()
+            print(c("  Complete in %.2f s" % dt, Color.BOLD, Color.GREEN))
+        return dt
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# SHARED NUMERIC HELPERS (module-level, no state)
+# ═══════════════════════════════════════════════════════════════════════
+
+from wg_common import (DTYPE, CHUNK_ROWS, _pole_pad, shift_north, shift_south, box_blur,
+                       save_gray, norm01)
+
+_F3 = np.float32(1.0 / 3.0)
+_G3 = np.float32(1.0 / 6.0)
+
+_grad3 = np.array([
+    [1, 1, 0], [-1, 1, 0], [1, -1, 0], [-1, -1, 0],
+    [1, 0, 1], [-1, 0, 1], [1, 0, -1], [-1, 0, -1],
+    [0, 1, 1], [0, -1, 1], [0, 1, -1], [0, -1, -1]
+], dtype=DTYPE)
+
+
+class VectorizedSimplexNoise:
+    """Seeded 3D simplex noise that operates on full numpy arrays at once."""
+
+    def __init__(self, seed=0):
+        rng = np.random.default_rng(seed)
+        perm = np.arange(256, dtype=np.int32)
+        rng.shuffle(perm)
+        self.perm = np.tile(perm, 2)
+        self.perm_mod12 = (self.perm % 12).astype(np.int32)
+
+    def noise3(self, x, y, z):
+        perm = self.perm
+        perm_mod12 = self.perm_mod12
+
+        s = (x + y + z) * _F3
+        i = np.floor(x + s).astype(np.int32)
+        j = np.floor(y + s).astype(np.int32)
+        k = np.floor(z + s).astype(np.int32)
+
+        i_f, j_f, k_f = i.astype(DTYPE), j.astype(DTYPE), k.astype(DTYPE)
+        t = (i_f + j_f + k_f) * _G3
+        X0, Y0, Z0 = i_f - t, j_f - t, k_f - t
+        del i_f, j_f, k_f, t
+        x0, y0, z0 = x - X0, y - Y0, z - Z0
+        del X0, Y0, Z0
+
+        A = x0 >= y0
+        B = y0 >= z0
+        C = x0 >= z0
+
+        case1 = A & B
+        case2 = A & ~B & C
+        case3 = A & ~B & ~C
+        case4 = ~A & ~B
+        case5 = ~A & B & ~C
+        case6 = ~A & B & C
+        del A, B, C
+
+        zeros = np.zeros_like(x0, dtype=np.int32)
+        ones = np.ones_like(x0, dtype=np.int32)
+
+        def pick(v1, v2, v3, v4, v5, v6):
+            out = zeros.copy()
+            out = np.where(case1, v1, out)
+            out = np.where(case2, v2, out)
+            out = np.where(case3, v3, out)
+            out = np.where(case4, v4, out)
+            out = np.where(case5, v5, out)
+            out = np.where(case6, v6, out)
+            return out
+
+        i1 = pick(ones, ones, zeros, zeros, zeros, zeros)
+        j1 = pick(zeros, zeros, zeros, zeros, ones, ones)
+        k1 = pick(zeros, zeros, ones, ones, zeros, zeros)
+        i2 = pick(ones, ones, ones, zeros, zeros, ones)
+        j2 = pick(ones, zeros, zeros, ones, ones, ones)
+        k2 = pick(zeros, ones, ones, ones, ones, zeros)
+        del case1, case2, case3, case4, case5, case6, zeros, ones
+
+        x1 = x0 - i1.astype(DTYPE) + _G3
+        y1 = y0 - j1.astype(DTYPE) + _G3
+        z1 = z0 - k1.astype(DTYPE) + _G3
+        x2 = x0 - i2.astype(DTYPE) + 2.0 * _G3
+        y2 = y0 - j2.astype(DTYPE) + 2.0 * _G3
+        z2 = z0 - k2.astype(DTYPE) + 2.0 * _G3
+        x3 = x0 - 1.0 + 3.0 * _G3
+        y3 = y0 - 1.0 + 3.0 * _G3
+        z3 = z0 - 1.0 + 3.0 * _G3
+
+        ii = np.mod(i, 256)
+        jj = np.mod(j, 256)
+        kk = np.mod(k, 256)
+        del i, j, k
+
+        def grad_index(di, dj, dk):
+            a = perm[np.mod(kk + dk, 256)]
+            b = perm[np.mod(jj + dj + a, 256)]
+            cc = perm_mod12[np.mod(ii + di + b, 256)]
+            return cc
+
+        gi0 = grad_index(0, 0, 0)
+        gi1 = grad_index(i1, j1, k1)
+        gi2 = grad_index(i2, j2, k2)
+        gi3 = grad_index(1, 1, 1)
+        del ii, jj, kk, i1, j1, k1, i2, j2, k2
+
+        def contribution(gi, xx, yy, zz):
+            t = np.float32(0.6) - xx * xx - yy * yy - zz * zz
+            t = np.maximum(t, 0.0)
+            g = _grad3[gi]
+            dot = g[..., 0] * xx + g[..., 1] * yy + g[..., 2] * zz
+            return (t ** 4) * dot
+
+        n0 = contribution(gi0, x0, y0, z0); del gi0, x0, y0, z0
+        n1 = contribution(gi1, x1, y1, z1); del gi1, x1, y1, z1
+        n2 = contribution(gi2, x2, y2, z2); del gi2, x2, y2, z2
+        n3 = contribution(gi3, x3, y3, z3); del gi3, x3, y3, z3
+
+        return np.float32(32.0) * (n0 + n1 + n2 + n3)
+
+
+
+
+def rotate_vector(v, axis, angle):
+    axis = axis / np.linalg.norm(axis)
+    return (v * np.cos(angle) + np.cross(axis, v) * np.sin(angle) +
+            axis * np.dot(axis, v) * (1 - np.cos(angle)))
+
+
+def lon_metric(H, W, lat_rows):
+    """Per-row factor (H,1) that converts a per-pixel longitude difference into
+    the same units as a per-pixel latitude difference: (dphi/dlam)/cos(lat)."""
+    return ((W / (2.0 * H)) / np.maximum(np.cos(lat_rows), COS_LAT_MIN))[:, None].astype(DTYPE)
+
+
+def gradient_east_north(a, metric=None):
+    """Central-difference gradient (per pixel). Pass `metric` (see lon_metric)
+    to include the 1/cos(lat) factor so east and north components are in the
+    same physical units; poles use cross-pole neighbours, not edge replication."""
+    a_wrap = np.pad(a, ((0, 0), (1, 1)), mode='wrap')
+    g_east = (a_wrap[:, 2:] - a_wrap[:, :-2]) / 2.0
+    a_p = _pole_pad(a, 1)
+    g_north = -(a_p[2:, :] - a_p[:-2, :]) / 2.0
+    if metric is not None:
+        g_east = g_east * metric
+    return g_east.astype(a.dtype), g_north.astype(a.dtype)
+
+
+def save_vector_field(u_field, v_field, path, mask=None):
+    H, W = u_field.shape
+    # Robust (percentile) normalization: a handful of sharp mountain-ridge
+    # or coastline pixels shouldn't set the scale for the whole field and
+    # wash out the broad-scale pattern everywhere else.
+    u_ref = np.percentile(np.abs(u_field), 97) + 1e-9
+    v_ref = np.percentile(np.abs(v_field), 97) + 1e-9
+    u_n = np.clip(u_field / u_ref, -1, 1)
+    v_n = np.clip(v_field / v_ref, -1, 1)
+    img = np.zeros((H, W, 3), dtype=np.uint8)
+    img[..., 0] = np.clip(127 + 127 * u_n, 0, 255).astype(np.uint8)
+    img[..., 1] = np.clip(127 + 127 * v_n, 0, 255).astype(np.uint8)
+    img[..., 2] = 180
+    if mask is not None:
+        img[~mask] = (20, 20, 20)
+    Image.fromarray(img).save(path)
+
+
+def geostrophic_wind(pressure, coriolis_f, metric=None):
+    """u = -(1/f) dP/dy, v = (1/f) dP/dx — the real geostrophic-balance
+    formula relating horizontal pressure gradients to wind via the
+    Coriolis force. Regularized near the equator where f -> 0; the caller
+    blends a prescribed trade wind over the equatorial band so the sign flip
+    of f_safe never reaches the final wind field."""
+    dP_east, dP_north = gradient_east_north(pressure, metric)
+    f_sign = np.where(coriolis_f >= 0, 1.0, -1.0).astype(DTYPE)
+    f_safe = f_sign * np.maximum(np.abs(coriolis_f), CORIOLIS_MIN)
+    u_g = (-dP_north / f_safe).astype(DTYPE)
+    v_g = (dP_east / f_safe).astype(DTYPE)
+    return u_g, v_g
+
+
+def ageostrophic_turn(u, v, turn_deg, strength):
+    """Blend geostrophic wind with a component rotated toward low pressure,
+    approximating real surface friction's effect of turning wind out of
+    strict geostrophic balance and into highs/lows (creates convergence
+    zones like the ITCZ instead of pure straight-line flow)."""
+    theta = np.radians(turn_deg)
+    cs, sn = np.cos(theta), np.sin(theta)
+    u_t = u * cs - v * sn
+    v_t = u * sn + v * cs
+    return ((1 - strength) * u + strength * u_t).astype(DTYPE), \
+           ((1 - strength) * v + strength * v_t).astype(DTYPE)
+
+
+def make_stommel_solver(mask, lat_rows, friction=None, max_width=None):
+    """Direct (sparse-LU) solver for the linear Stommel gyre equation
+        r * lap(psi) + beta * dpsi/dx = curl_z(tau)
+    on the sphere, with psi = 0 on every coast (rigid lid). On a sphere
+    beta*psi_x = 2*Omega*dpsi/dlambda, so dividing by 2*Omega gives
+        rho * lap(psi) + dpsi/dlambda = f,     rho = r/(2*Omega).
+    The beta term makes the solution westward-intensified (a real western
+    boundary current), which the old Poisson relaxation could not produce.
+    Finite-volume form: no flux through the poles (cos = 0 there). The matrix
+    does not depend on the forcing, so it is factorised once and reused.
+    Runs on a coarsened grid (<= max_width wide) and is bilinearly
+    interpolated back. Returns solve(forcing) -> psi at full resolution."""
+    from scipy import sparse
+    from scipy.sparse.linalg import splu
+    from scipy.ndimage import map_coordinates
+    friction = STOMMEL_FRICTION_RAD if friction is None else friction
+    max_width = STOMMEL_MAX_COARSE_WIDTH if max_width is None else max_width
+    H, W = mask.shape
+    s_ = max(1, int(np.ceil(W / max_width)))
+    Hc, Wc = max(4, H // s_), max(4, W // s_)
+    rows = np.minimum(((np.arange(Hc) + 0.5) * H / Hc).astype(int), H - 1)
+    cols = np.minimum(((np.arange(Wc) + 0.5) * W / Wc).astype(int), W - 1)
+    m_c = box_blur(mask.astype(DTYPE), max(1, s_ // 2))[rows][:, cols] > 0.5
+    dphi, dlam = np.pi / Hc, 2.0 * np.pi / Wc
+    phi = np.pi / 2 - (np.arange(Hc) + 0.5) * dphi
+    c_i = np.cos(phi)
+    c_half = np.sin((np.arange(Hc + 1)) * dphi)            # cos at row interfaces; 0 at both poles
+    idx = -np.ones((Hc, Wc), dtype=np.int64)
+    n = int(m_c.sum())
+    idx[m_c] = np.arange(n)
+    I, J, V = [], [], []
+    ii, jj = np.nonzero(m_c)
+    me = idx[ii, jj]
+    ci = c_i[ii]
+    I.append(me); J.append(me); V.append(np.zeros(n))
+    diag = np.zeros(n)
+    def add(nb_i, nb_j, coef):
+        ok = (nb_i >= 0) & (nb_i < Hc)
+        nbv = np.where(ok, idx[np.clip(nb_i, 0, Hc - 1), nb_j % Wc], -1)
+        good = nbv >= 0
+        I.append(me[good]); J.append(nbv[good]); V.append(coef[good])
+    zon = friction / (ci * dlam ** 2)
+    adv = ci / (2.0 * dlam)
+    add(ii, jj + 1, zon + adv); add(ii, jj - 1, zon - adv)
+    diag -= 2 * zon
+    cn, cs = c_half[ii], c_half[ii + 1]                    # north / south interface cos
+    add(ii - 1, jj, friction * cn / dphi ** 2); add(ii + 1, jj, friction * cs / dphi ** 2)
+    diag -= friction * (cn + cs) / dphi ** 2
+    V[0] = diag
+    A = sparse.csc_matrix((np.concatenate(V), (np.concatenate(I), np.concatenate(J))), shape=(n, n))
+    lu = splu(A) if n else None
+    # full-res sampling coordinates (rows padded by one for interpolation)
+    yy = (np.arange(H) + 0.5) * Hc / H - 0.5 + 1.0
+    xx = (np.arange(W) + 0.5) * Wc / W - 0.5
+    coords = np.stack(np.meshgrid(yy, xx, indexing='ij'))
+    box = max(1, s_)
+
+    def solve(forcing):
+        psi = np.zeros(mask.shape, dtype=DTYPE)
+        if n == 0:
+            return psi
+        f_c = box_blur(forcing.astype(DTYPE), box)[rows][:, cols]
+        rhs = (c_i[ii] * f_c[ii, jj]).astype(np.float64)
+        sol = lu.solve(rhs)
+        grid = np.zeros((Hc, Wc))
+        grid[ii, jj] = sol
+        grid = np.concatenate([grid[:1], grid, grid[-1:]], axis=0)
+        fine = map_coordinates(grid, coords, order=1, mode='grid-wrap')
+        return (fine * mask).astype(DTYPE)
+    return solve
+
+
+def pick_deposits(score, mask, pct, smooth_radius=None, dilate_radius=1):
+    if not mask.any():
+        return np.zeros(score.shape, dtype=bool)
+    if smooth_radius is None:
+        smooth_radius = max(6, score.shape[1] // 250)
+    s = box_blur(score.astype(DTYPE), smooth_radius)
+    thresh = np.percentile(s[mask], pct)
+    picked = mask & (s > thresh)
+    if dilate_radius > 0:
+        picked = box_blur(picked.astype(DTYPE), dilate_radius) > 0.0
+    return picked
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# MAP PROJECTIONS
+# ═══════════════════════════════════════════════════════════════════════
+#
+# Each projection is defined by an *inverse* grid function that, for every
+# output pixel, returns (lon, lat) in radians plus a validity mask. We then
+# sample the equirectangular source image at those coordinates.
+#
+# The heavy work (pixel gather indices + interpolation weights + graticule
+# masks) is computed ONCE per (projection, output size) and reused across
+# every output image — that's what makes the reprojection stage fast.
+
+# Robinson projection tables (0°–90°, every 5° latitude)
+_ROB_LATS_DEG = np.arange(0, 91, 5, dtype=np.float64)
+_ROB_X = np.array([1.0000, 0.9986, 0.9954, 0.9900, 0.9822, 0.9730,
+                   0.9600, 0.9427, 0.9216, 0.8962, 0.8679, 0.8350,
+                   0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722,
+                   0.5322], dtype=np.float64)
+_ROB_Y = np.array([0.0000, 0.0620, 0.1240, 0.1860, 0.2480, 0.3100,
+                   0.3720, 0.4340, 0.4958, 0.5571, 0.6176, 0.6769,
+                   0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761,
+                   1.0000], dtype=np.float64)
+
+# Equal Earth projection constants
+_EE_A1, _EE_A2, _EE_A3, _EE_A4 = 1.340264, -0.081106, 0.000893, 0.003796
+_EE_M = np.sqrt(3.0) / 2.0
+
+
+def _grid_equirect(W, H, **_):
+    lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=np.float32)
+    lat = np.linspace(np.pi/2, -np.pi/2, H, dtype=np.float32)
+    lon_g, lat_g = np.meshgrid(lon, lat)
+    return lon_g, lat_g, np.ones((H, W), dtype=bool)
+
+
+def _grid_mercator(W, H, lat_max_deg=85.05112878, **_):
+    lat_max = np.radians(lat_max_deg)
+    y_max = np.log(np.tan(np.pi/4 + lat_max/2))
+    lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=np.float32)
+    y = np.linspace(y_max, -y_max, H, dtype=np.float32)
+    lon_g, y_g = np.meshgrid(lon, y)
+    lat_g = (2.0 * np.arctan(np.exp(y_g)) - np.pi/2).astype(np.float32)
+    return lon_g, lat_g, np.ones((H, W), dtype=bool)
+
+
+def _grid_mollweide(W, H, **_):
+    s2 = np.sqrt(2.0)
+    x = np.linspace(-2*s2, 2*s2, W, dtype=np.float32)
+    y = np.linspace(s2, -s2, H, dtype=np.float32)
+    xg, yg = np.meshgrid(x, y)
+    theta = np.arcsin(np.clip(yg / s2, -1.0, 1.0))
+    lat = np.arcsin(np.clip((2*theta + np.sin(2*theta)) / np.pi, -1.0, 1.0))
+    cos_t = np.cos(theta)
+    safe = np.abs(cos_t) > 1e-6
+    lon = np.where(safe, np.pi * xg / (2*s2 * np.where(safe, cos_t, 1.0)), 0.0)
+    valid = safe | (np.abs(xg) < 1e-3)
+    valid &= (np.abs(xg) <= 2*s2 + 1e-4) & (np.abs(yg) <= s2 + 1e-4)
+    lon = np.clip(lon, -np.pi, np.pi)
+    return lon.astype(np.float32), lat.astype(np.float32), valid
+
+
+def _grid_robinson(W, H, **_):
+    x_max = 0.8487 * np.pi
+    y_max = 1.3523
+    x = np.linspace(-x_max, x_max, W, dtype=np.float32)
+    y = np.linspace(y_max, -y_max, H, dtype=np.float32)
+    xg, yg = np.meshgrid(x, y)
+
+    y_target = np.clip(np.abs(yg) / y_max, 0.0, 1.0)
+    phi_deg = np.interp(y_target, _ROB_Y, _ROB_LATS_DEG)
+    phi = np.radians(phi_deg)
+    lat = np.sign(yg) * phi
+    x_coef = np.interp(phi_deg, _ROB_LATS_DEG, _ROB_X)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        lon = xg / (0.8487 * x_coef)
+    valid = (np.abs(xg) <= 0.8487 * x_coef * np.pi + 1e-4)
+    lon = np.clip(lon, -np.pi, np.pi)
+    return lon.astype(np.float32), lat.astype(np.float32), valid
+
+
+def _grid_lambert(W, H, **_):
+    lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=np.float32)
+    y = np.linspace(1.0, -1.0, H, dtype=np.float32)
+    lon_g, y_g = np.meshgrid(lon, y)
+    lat_g = np.arcsin(np.clip(y_g, -1.0, 1.0)).astype(np.float32)
+    return lon_g, lat_g, np.ones((H, W), dtype=bool)
+
+
+def _grid_gall_peters(W, H, **_):
+    c45 = np.cos(np.radians(45.0))
+    x_max = np.pi * c45
+    y_max = 1.0 / c45
+    x = np.linspace(-x_max, x_max, W, dtype=np.float32)
+    y = np.linspace(y_max, -y_max, H, dtype=np.float32)
+    xg, yg = np.meshgrid(x, y)
+    lon = xg / c45
+    lat = np.arcsin(np.clip(yg * c45, -1.0, 1.0))
+    return lon.astype(np.float32), lat.astype(np.float32), np.ones((H, W), dtype=bool)
+
+
+def _grid_equal_earth(W, H, **_):
+    x_max = np.pi / (_EE_M * _EE_A1)
+    th_p = np.pi / 3.0
+    y_max = th_p * (_EE_A1 + _EE_A2*th_p**2 + th_p**6 * (_EE_A3 + _EE_A4*th_p**2))
+    x = np.linspace(-x_max, x_max, W, dtype=np.float32)
+    y = np.linspace(y_max, -y_max, H, dtype=np.float32)
+    xg, yg = np.meshgrid(x, y)
+
+    # Newton iteration to invert y(θ)
+    theta = yg / _EE_A1
+    for _ in range(15):
+        t2 = theta * theta
+        t6 = t2 * t2 * t2
+        f = theta * (_EE_A1 + _EE_A2*t2 + t6*(_EE_A3 + _EE_A4*t2)) - yg
+        fp = _EE_A1 + 3*_EE_A2*t2 + t6*(7*_EE_A3 + 9*_EE_A4*t2)
+        theta = theta - f / (fp + 1e-12)
+
+    t2 = theta * theta
+    t6 = t2 * t2 * t2
+    denom = _EE_M * (_EE_A1 + 3*_EE_A2*t2 + t6*(7*_EE_A3 + 9*_EE_A4*t2))
+    cos_t = np.cos(theta)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        lon = xg * denom / (cos_t + 1e-12)
+    lat = np.arcsin(np.clip(2.0 * np.sin(theta) / np.sqrt(3.0), -1.0, 1.0))
+    valid = np.abs(lat) <= np.pi/2 + 1e-4
+    lon = np.clip(lon, -np.pi, np.pi)
+    return lon.astype(np.float32), lat.astype(np.float32), valid
+
+
+def _grid_orthographic(W, H, center_lat=20.0, center_lon=0.0, **_):
+    lat0 = np.radians(center_lat)
+    lon0 = np.radians(center_lon)
+    x = np.linspace(-1.0, 1.0, W, dtype=np.float32)
+    y = np.linspace(1.0, -1.0, H, dtype=np.float32)
+    xg, yg = np.meshgrid(x, y)
+    rho = np.sqrt(xg*xg + yg*yg)
+    valid = rho <= 1.0
+    rho_c = np.clip(rho, 0.0, 1.0)
+    cc = np.arcsin(rho_c)
+    sinc, cosc = np.sin(cc), np.cos(cc)
+
+    safe = rho > 1e-6
+    rho_safe = np.where(safe, rho, 1.0)
+
+    lat = np.where(
+        safe,
+        np.arcsin(np.clip(cosc * np.sin(lat0) +
+                          yg * sinc * np.cos(lat0) / rho_safe, -1.0, 1.0)),
+        lat0)
+    lon = np.where(
+        safe,
+        lon0 + np.arctan2(xg * sinc,
+                          rho_safe * np.cos(lat0) * cosc -
+                          yg * np.sin(lat0) * sinc),
+        lon0)
+    lon = (lon + np.pi) % (2*np.pi) - np.pi
+    return lon.astype(np.float32), lat.astype(np.float32), valid
+
+
+PROJECTIONS: Dict[str, Dict[str, Any]] = {
+    "equirectangular": {
+        "func": _grid_equirect, "aspect": 2.0,
+        "desc": "Plate carrée — simple lon/lat grid (native format)",
+    },
+    "mercator": {
+        "func": _grid_mercator, "aspect": 1.0,
+        "desc": "Mercator — conformal, Web Mercator limits (±85.05°)",
+    },
+    "mollweide": {
+        "func": _grid_mollweide, "aspect": 2.0,
+        "desc": "Mollweide — equal-area pseudocylindrical",
+    },
+    "robinson": {
+        "func": _grid_robinson, "aspect": 1.9716,
+        "desc": "Robinson — compromise, aesthetically pleasing",
+    },
+    "lambert": {
+        "func": _grid_lambert, "aspect": float(np.pi),
+        "desc": "Lambert cylindrical equal-area",
+    },
+    "gall_peters": {
+        "func": _grid_gall_peters, "aspect": float(np.pi / 2),
+        "desc": "Gall–Peters — equal-area, 45° standard parallel",
+    },
+    "equal_earth": {
+        "func": _grid_equal_earth, "aspect": 2.054,
+        "desc": "Equal Earth — modern equal-area pseudocylindrical",
+    },
+    "orthographic": {
+        "func": _grid_orthographic, "aspect": 1.0,
+        "desc": "Orthographic — globe as seen from space",
+    },
+}
+
+
+def precompute_reprojection(proj_name, W_src, H_src, out_w,
+                            nearest=False, **proj_kwargs):
+    """Compute pixel gather indices and (optionally) bilinear weights ONCE.
+
+    Returns a dict that can be passed to `apply_reprojection` for any number
+    of images that share the same source size and target geometry.
+    """
+    entry = PROJECTIONS[proj_name]
+    out_h = max(1, int(round(out_w / entry["aspect"])))
+    lon_g, lat_g, valid = entry["func"](out_w, out_h, **proj_kwargs)
+
+    # Map lon/lat → fractional source pixel coordinates.
+    x = np.mod((lon_g / (2*np.pi) + 0.5) * W_src, W_src)
+    y = np.clip((0.5 - lat_g / np.pi) * H_src - 0.5, 0, H_src - 1)   # source rows are cell-centred
+
+    if nearest:
+        xi = np.round(x).astype(np.int32) % W_src
+        yi = np.clip(np.round(y).astype(np.int32), 0, H_src - 1)
+        return dict(out_h=out_h, valid=valid, lon_g=lon_g, lat_g=lat_g,
+                    nearest=True, xi=xi, yi=yi)
+
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    x1 = (x0 + 1) % W_src
+    y1 = np.minimum(y0 + 1, H_src - 1)
+    fx = (x - x0).astype(np.float32)
+    fy = (y - y0).astype(np.float32)
+
+    w00 = ((1 - fx) * (1 - fy)).astype(np.float32)
+    w10 = (fx       * (1 - fy)).astype(np.float32)
+    w01 = ((1 - fx) * fy      ).astype(np.float32)
+    w11 = (fx       * fy      ).astype(np.float32)
+
+    return dict(out_h=out_h, valid=valid, lon_g=lon_g, lat_g=lat_g,
+                nearest=False,
+                x0=x0, x1=x1, y0=y0, y1=y1,
+                w00=w00, w10=w10, w01=w01, w11=w11)
+
+
+def apply_reprojection(src, pre):
+    """Apply a cached reprojection to one image (2D grayscale or 3D RGB/RGBA)."""
+    if pre.get("nearest", False):
+        out = src[pre["yi"], pre["xi"]]
+    else:
+        sf = src.astype(np.float32)
+        x0, x1, y0, y1 = pre["x0"], pre["x1"], pre["y0"], pre["y1"]
+        w00, w10 = pre["w00"], pre["w10"]
+        w01, w11 = pre["w01"], pre["w11"]
+        if src.ndim == 3:
+            w00 = w00[..., None]; w10 = w10[..., None]
+            w01 = w01[..., None]; w11 = w11[..., None]
+        out = (sf[y0, x0] * w00 + sf[y0, x1] * w10 +
+               sf[y1, x0] * w01 + sf[y1, x1] * w11)
+        if src.dtype == np.uint8:
+            out = np.clip(out, 0, 255).astype(np.uint8)
+        else:
+            out = out.astype(src.dtype)
+
+    if not pre["valid"].all():
+        out[~pre["valid"]] = 0
+    return out
+
+
+def precompute_graticule(lon_g, lat_g, valid, spacing_deg):
+    """Compute the lat/lon line mask and edge labels ONCE."""
+    sp = np.radians(spacing_deg)
+    lat_vals = np.arange(-np.pi/2 + sp, np.pi/2 - 1e-6, sp)
+    lon_vals = np.arange(-np.pi,       np.pi - 1e-6, sp)
+
+    masks = np.zeros(lon_g.shape, dtype=bool)
+    labels = []
+
+    def _crossings(d):
+        # The product is computed once per axis, not twice.
+        prod_h = d[:, :-1] * d[:, 1:]
+        prod_v = d[:-1, :] * d[1:, :]
+        m = np.zeros_like(d, dtype=bool)
+        m[:, :-1] |= prod_h < 0
+        m[:, 1:]  |= prod_h < 0
+        m[:-1, :] |= prod_v < 0
+        m[1:, :]  |= prod_v < 0
+        return m
+
+    for v in lat_vals:
+        m = _crossings(lat_g - v) & valid
+        masks |= m
+        if m.any():
+            rr, cc = np.where(m)
+            i = int(np.argmin(cc))
+            labels.append((int(rr[i]), int(cc[i]),
+                           f"{int(round(np.degrees(v)))}\u00b0"))
+
+    for v in lon_vals:
+        d = np.mod(lon_g - v + np.pi, 2*np.pi) - np.pi
+        m = _crossings(d) & valid
+        masks |= m
+        if m.any():
+            rr, cc = np.where(m)
+            i = int(np.argmin(rr))
+            labels.append((int(rr[i]), int(cc[i]),
+                           f"{int(round(np.degrees(v)))}\u00b0"))
+
+    return masks, labels
+
+
+def overlay_graticule(pil_img, mask, labels,
+                      line_color=(255, 255, 255), line_alpha=110):
+    """Stamp a precomputed graticule mask + labels onto a PIL image."""
+    from PIL import ImageDraw, ImageFont
+
+    if pil_img.mode not in ("RGB", "RGBA"):
+        pil_img = pil_img.convert("RGB")
+
+    arr = np.array(pil_img)
+    a = line_alpha / 255.0
+    rgb = np.array(line_color, dtype=np.float32)
+    arr[mask] = (arr[mask].astype(np.float32) * (1 - a) + rgb * a).astype(np.uint8)
+
+    out = Image.fromarray(arr)
+    draw = ImageDraw.Draw(out)
+
+    try:
+        fsize = max(10, arr.shape[1] // 90)
+        font = _font(FONT_REGULAR, fsize)
+    except OSError:
+        font = ImageFont.load_default()
+
+    for r, cc, txt in labels:
+        try:
+            draw.text((cc + 3, r + 3), txt, font=font,
+                      fill=(255, 255, 255, 255),
+                      stroke_width=2, stroke_fill=(0, 0, 0, 200))
+        except TypeError:
+            draw.text((cc + 3, r + 3), txt, font=font,
+                      fill=(255, 255, 255, 255))
+    return out
+
+
+def save_latlon_npz(path, proj_name, out_w, **proj_kwargs):
+    """Write lon/lat/valid grids (radians) for the projected map to .npz."""
+    entry = PROJECTIONS[proj_name]
+    out_h = max(1, int(round(out_w / entry["aspect"])))
+    lon_g, lat_g, valid = entry["func"](out_w, out_h, **proj_kwargs)
+    np.savez(path, lon=lon_g, lat=lat_g, valid=valid,
+             projection=np.array(proj_name),
+             lon_units=np.array("radians"), lat_units=np.array("radians"))
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# TUNING CONSTANTS (not user-facing)
+# ═══════════════════════════════════════════════════════════════════════
+
+OMEGA = 0.0000727220521664
+
+PLATE_BASE_WEIGHT   = 0.25
+MOUNTAIN_WEIGHT     = 0.65
+RIFT_WEIGHT         = 0.45
+FINAL_SMOOTH_RADIUS = 5
+
+CONTINENT_FREQ         = 0.8
+CONTINENT_OCTAVES      = 3
+CONTINENT_PERSISTENCE  = 0.5
+CONTINENT_LACUNARITY   = 2.0
+CONTINENT_NOISE_WEIGHT = 1.5
+
+DETAIL_FREQ            = 6.0
+DETAIL_OCTAVES         = 3
+DETAIL_PERSISTENCE     = 0.5
+DETAIL_LACUNARITY      = 2.0
+DETAIL_NOISE_WEIGHT    = 0.35
+
+MOUNTAIN_BELT_BLUR_RADIUS = 8
+MOUNTAIN_BELT_BLUR_PASSES = 3
+
+WIND_NOISE_FREQ = 4.0       # mesoscale eddies (was 2.0: planetary-scale wobble; 10 with 5 octaves was pixel-scale speckle)
+WIND_NOISE_OCTAVES = 2
+WIND_NOISE_PERSISTENCE = 0.5
+WIND_NOISE_LACUNARITY = 2.0
+
+NUM_HOTSPOTS          = 4
+HOTSPOT_CHAIN_LENGTH  = 7
+HOTSPOT_STEP_ANGLE    = 0.045
+HOTSPOT_PEAK_HEIGHT   = 1.1
+HOTSPOT_AGE_DECAY     = 0.72
+HOTSPOT_RADIUS        = 0.035
+ARC_VOLCANO_WEIGHT    = 0.9
+ARC_VOLCANO_PERCENTILE = 97
+ARC_VOLCANO_SPARSITY  = 0.85
+
+THERMAL_EROSION_ITERATIONS = 6
+THERMAL_TALUS_ANGLE        = 0.05
+THERMAL_EROSION_RATE       = 0.5
+HYDRAULIC_EROSION_STRENGTH = 0.55
+
+OROGRAPHIC_BLOCKING   = 0.6    # max fraction of the upslope wind component removed
+OROGRAPHIC_DEFLECTION = 0.5    # fraction of that component redirected along the contours
+WIND_OROGRAPHIC_SMOOTH_RADIUS = 2
+
+CURRENT_WIND_COUPLING    = 0.8
+CURRENT_GYRE_COUPLING    = 0.9
+CURRENT_RELAX_ITERATIONS = 30
+CURRENT_RELAX_ALPHA      = 0.75
+
+# ── Coupled climate model (energy balance + geostrophic circulation) ────
+# Real, textbook relations (Budyko–Sellers energy balance, geostrophic
+# wind, Ekman transport, Sverdrup vorticity balance), solved iteratively
+# and coupled to each other and to the planet's own geography, rather
+# than a single fixed formula.
+SOLAR_CONSTANT          = 1361.0     # W/m^2, real TOA solar constant
+OLR_A                   = 203.3      # Budyko–Sellers outgoing-longwave intercept (W/m^2)
+OLR_B                   = 2.09       # Budyko–Sellers outgoing-longwave slope (W/m^2 per °C)
+# Budyko-Sellers A/B are calibrated to PLANETARY albedo (surface + cloud), so
+# the ocean value is ~0.26, not the 0.08 open-water surface albedo (which gave
+# +60 C tropical oceans once the EBM was actually allowed to converge).
+OCEAN_ALBEDO            = 0.26
+LAND_ALBEDO             = 0.30
+ICE_ALBEDO              = 0.62
+ICE_ONSET_C             = 0.0        # ice fraction starts to rise below this temperature...
+ICE_TRANSITION_C        = 10.0       # ...and reaches 100% this many degrees colder (smooth ramp)
+HEAT_CAPACITY_LAND      = 0.22e8     # J/m^2/K — low thermal inertia
+HEAT_CAPACITY_OCEAN     = 2.2e8      # J/m^2/K — ocean mixed layer, ~10x land
+CLIMATE_DIFFUSIVITY     = 0.6        # turbulent heat-diffusion coefficient
+CLIMATE_PSEUDO_STEP     = 0.1        # dt/C per iteration (K per W/m^2). Local pseudo-time stepping: dt_i = this * C_i,
+                                     # so heat capacity (which cancels at steady state) cannot bias land vs ocean.
+CLIMATE_OUTER_ITERATIONS  = 5        # default for PlanetConfig.climate_passes (--climate-passes): T <-> wind <-> currents coupling loop
+CLIMATE_INNER_EBM_STEPS  = 14       # 70 steps at dt/C*B = 0.21 -> e^-14 of the initial error        # EBM time-steps relaxed per outer iteration
+LAPSE_RATE_C_PER_KM     = 6.5        # real atmospheric lapse rate
+MAX_ELEV_KM             = 8.0        # altitude(1.0) maps to this many km
+CORIOLIS_MIN            = 1e-5
+EQ_TRADE_BAND_DEG       = 5.0        # |lat| below this: prescribed trade winds replace geostrophy
+EQ_TRADE_BLEND_DEG      = 10.0       # width of the smooth hand-over to geostrophic wind
+TRADE_WIND_SPEED        = 0.6        # prescribed easterly speed (normalised wind units)
+# Surface circulation. The temperature-derived pressure field is monotonic in
+# latitude, so on its own it gives one equatorward flow per hemisphere (no
+# westerlies, hence no gyres and a degenerate wind-stress curl). A prescribed
+# three-cell zonal-mean circulation (trades / westerlies / polar easterlies,
+# Hadley-Ferrel-polar meridional flow) is therefore the backbone, and the
+# pressure-driven wind (coastal lows, monsoon-like flow) modulates it.
+WIND_BASE_ZONAL         = 0.7        # amplitude of the prescribed zonal wind
+WIND_BASE_MERIDIONAL    = 0.25       # amplitude of the prescribed meridional flow
+WIND_PRESSURE_WEIGHT    = 0.5        # weight of the pressure-driven (geostrophic) wind
+WIND_TURBULENCE_AMP     = 0.08       # eddy noise amplitude (normalised wind units)
+HEMISPHERE_SMOOTH_DEG   = 8.0        # width of the smooth +1/-1 hemisphere transition
+COS_LAT_MIN             = 0.3        # floor on cos(lat) in 1/cos(lat) metric factors
+PRESSURE_COUPLING       = 6.0        # thermal-low strength per °C anomaly
+FRICTION_TURN_DEG       = 25.0       # ageostrophic inflow angle toward lows
+FRICTION_STRENGTH       = 0.5
+AIR_DENSITY             = 1.2
+WIND_STRESS_CD          = 0.0013     # ocean drag coefficient
+EKMAN_DEFLECTION_DEG    = 45.0       # classic Ekman surface-current deflection
+STOMMEL_FRICTION_RAD    = 0.04       # r/(2*Omega): western-boundary-layer width in radians
+STOMMEL_MAX_COARSE_WIDTH = 512       # the gyre solve runs on a grid at most this wide
+TEMP_NORM_MIN_C         = -25.0      # fixed (absolute) range used to normalise temperature
+TEMP_NORM_MAX_C         = 41.0       # => biome thresholds 0.15/0.30/0.45/0.65 = -15/-5/5/18 C
+ARC_VOLCANO_BLUR_SIGMA  = 3.0        # extra softening of the arc-volcanism field (px)
+ADVECTION_COUPLING_ATMOS = 0.35
+ADVECTION_COUPLING_OCEAN = 0.55
+
+RIVER_PERCENTILE   = 98.2
+MAX_LAKES          = 10
+LAKE_MIN_ACCUM_PERCENTILE = 90
+LAKE_BASE_DEPTH    = 0.015
+LAKE_ACCUM_SCALE   = 0.008
+LAKE_MAX_CELLS     = 900
+
+MAP_CIRCUMFERENCE_KM = 40000.0
+FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+FONT_BOLD    = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def _font(path, size):
+    """Load a TrueType font portably: the hard-coded Linux path first, then the
+    bare file name (Pillow searches the platform font directories), then
+    Pillow's built-in scalable default, then the tiny bitmap font."""
+    from PIL import ImageFont
+    for cand in (path, os.path.basename(path)):
+        try:
+            return ImageFont.truetype(cand, size)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# THE PIPELINE
+# ═══════════════════════════════════════════════════════════════════════
+
+def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
+    if cfg.output_glb and not _HAVE_TRIMESH:
+        raise RuntimeError("GLB export needs the 'trimesh' package (pip install trimesh). "
+                           "Install it or disable GLB export.")
+    """
+    Run the full generation pipeline for `cfg`. `progress` is a Progress
+    reporter that receives `with progress.stage(name):` blocks. Returns a
+    small summary dict (seed used, runtime, output files written).
+    """
+    W, H = cfg.W, cfg.H
+    seed = cfg.resolved_seed()
+    climate_passes = int(cfg.climate_passes)
+    if not (1 <= climate_passes <= 100):
+        raise ValueError("climate_passes must be between 1 and 100")
+    num_plates = cfg.num_plates
+    tilt_deg = cfg.tilt_deg
+    season = cfg.season
+    land_fraction = cfg.land_fraction
+    output_prefix = cfg.output_prefix
+
+    if progress.enabled:
+        print()
+        print(c("  Generating planet", Color.BOLD, Color.BR_CYAN))
+        print(c(f"  seed = {seed}", Color.GREY))
+        print()
+
+    rng = np.random.default_rng(seed)
+    geo_ledger = None
+    written = []
+    binary_outputs = set()   # files that want nearest-neighbour reprojection
+
+    # ── Spherical grid ───────────────────────────────────────────────
+    with progress.stage("Spherical grid"):
+        lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=DTYPE)
+        # Cell-centred rows: no row sits exactly on a pole, so the poles are not
+        # W duplicated points (fixes degenerate polar flow/blur/gradient artefacts).
+        lat = (np.pi/2 - (np.arange(H) + 0.5) * (np.pi / H)).astype(DTYPE)
+        lon_grid, lat_grid = np.meshgrid(lon, lat)
+        metric_rows = lon_metric(H, W, lat.astype(np.float64))
+        grad_en = lambda a: gradient_east_north(a, metric_rows)
+
+        cos_lat = np.cos(lat_grid); sin_lat = np.sin(lat_grid)
+        cos_lon = np.cos(lon_grid); sin_lon = np.sin(lon_grid)
+
+        px = cos_lat * cos_lon
+        py = cos_lat * sin_lon
+        pz = sin_lat
+
+        east_x, east_y = -sin_lon, cos_lon
+        north_x = -sin_lat * cos_lon
+        north_y = -sin_lat * sin_lon
+        north_z = cos_lat
+
+        coriolis_f = 2 * OMEGA * sin_lat.astype(np.float64)
+        coriolis_f = coriolis_f.astype(DTYPE)
+
+    # ── Tectonic plates ──────────────────────────────────────────────
+    with progress.stage("Tectonic plates"):
+        def random_unit_vectors(n, rng):
+            v = rng.standard_normal((n, 3))
+            v /= np.linalg.norm(v, axis=1, keepdims=True)
+            return v
+
+        # All plate parameters are drawn up front (same RNG order as always), so the
+        # plate seeds can then be moved to the requested geologic age.
+        plate_seeds0 = random_unit_vectors(num_plates, rng)
+        euler_poles = random_unit_vectors(num_plates, rng)
+        angular_speeds = rng.uniform(0.4, 1.2, size=num_plates)
+        plate_base = rng.uniform(-0.6, 0.6, size=num_plates)
+        age_myr = cfg.geo_age_myr
+        if age_myr is None:
+            plate_seeds = plate_seeds0
+        else:
+            import geotime
+            plate_seeds = geotime.seeds_at(plate_seeds0, euler_poles, angular_speeds, age_myr)
+
+        plate_id = np.zeros((H, W), dtype=np.int32)
+        for row_start in range(0, H, CHUNK_ROWS):
+            row_end = min(row_start + CHUNK_ROWS, H)
+            px_c, py_c, pz_c = px[row_start:row_end], py[row_start:row_end], pz[row_start:row_end]
+            best_dot_c = np.full(px_c.shape, -np.inf, dtype=DTYPE)
+            plate_id_c = np.zeros(px_c.shape, dtype=np.int32)
+            for i in range(num_plates):
+                sx, sy, sz = float(plate_seeds[i, 0]), float(plate_seeds[i, 1]), float(plate_seeds[i, 2])
+                d = (sx*px_c + sy*py_c + sz*pz_c).astype(DTYPE)
+                better = d > best_dot_c
+                best_dot_c = np.where(better, d, best_dot_c)
+                plate_id_c = np.where(better, i, plate_id_c)
+            plate_id[row_start:row_end] = plate_id_c
+        del best_dot_c, plate_id_c
+
+        pole_x = euler_poles[plate_id, 0].astype(DTYPE)
+        pole_y = euler_poles[plate_id, 1].astype(DTYPE)
+        pole_z = euler_poles[plate_id, 2].astype(DTYPE)
+        speed_px = angular_speeds[plate_id].astype(DTYPE)
+
+        vel_x = speed_px * (pole_y*pz - pole_z*py)
+        vel_y = speed_px * (pole_z*px - pole_x*pz)
+        vel_z = speed_px * (pole_x*py - pole_y*px)
+        del pole_x, pole_y, pole_z, speed_px
+
+    # ── Boundary stress ──────────────────────────────────────────────
+    with progress.stage("Boundary stress"):
+        plate_E = np.roll(plate_id, -1, axis=1)
+        plate_W = np.roll(plate_id,  1, axis=1)
+        plate_N = shift_north(plate_id)
+        plate_S = shift_south(plate_id)
+
+        def dot_east(dx, dy):     return dx*east_x + dy*east_y
+        def dot_north(dx, dy, dz): return dx*north_x + dy*north_y + dz*north_z
+
+        stress = np.zeros((H, W), dtype=DTYPE)
+        for shift_fn, _, plate_nb, dot_fn, sign in [
+            (lambda a: np.roll(a, -1, axis=1), None, plate_E, dot_east,  +1),
+            (lambda a: np.roll(a,  1, axis=1), None, plate_W, dot_east,  -1),
+            (shift_north,                      None, plate_N, dot_north, +1),
+            (shift_south,                      None, plate_S, dot_north, -1),
+        ]:
+            vx_nb, vy_nb, vz_nb = shift_fn(vel_x), shift_fn(vel_y), shift_fn(vel_z)
+            dvx, dvy, dvz = vx_nb - vel_x, vy_nb - vel_y, vz_nb - vel_z
+            if dot_fn is dot_east:
+                conv = -sign * dot_east(dvx, dvy)
+            else:
+                conv = -sign * dot_north(dvx, dvy, dvz)
+            stress += np.where(plate_nb != plate_id, conv, 0.0).astype(DTYPE)
+        del vx_nb, vy_nb, vz_nb, dvx, dvy, dvz
+
+        stress_smooth = stress
+        for _ in range(MOUNTAIN_BELT_BLUR_PASSES):
+            stress_smooth = box_blur(stress_smooth, MOUNTAIN_BELT_BLUR_RADIUS)
+
+    # ── Geologic history (optional) ──────────────────────────────────
+    if age_myr is not None:
+        with progress.stage("Geologic history"):
+            # Mountain belts with memory: plates are stepped through the preceding
+            # history, belts form at convergence, ride with their plate and erode.
+            stress_smooth = geotime.orogeny_field(
+                plate_seeds0, euler_poles, angular_speeds, age_myr, H, W,
+                MOUNTAIN_BELT_BLUR_RADIUS, MOUNTAIN_BELT_BLUR_PASSES, reference=stress_smooth)
+    else:
+        progress.skip()
+
+    # ── Volcanism & hotspots ─────────────────────────────────────────
+    with progress.stage("Volcanism & hotspots"):
+        volcanic_field = np.zeros((H, W), dtype=DTYPE)
+
+        hotspot_seeds = random_unit_vectors(NUM_HOTSPOTS, rng)
+        for h in range(NUM_HOTSPOTS):
+            p0 = hotspot_seeds[h]
+            host_plate = int(np.argmax(plate_seeds @ p0))
+            pole = euler_poles[host_plate]
+            speed = angular_speeds[host_plate]
+            for age in range(HOTSPOT_CHAIN_LENGTH):
+                angle = age * HOTSPOT_STEP_ANGLE * np.sign(speed if speed != 0 else 1.0)
+                point = rotate_vector(p0, pole, angle)
+                amplitude = HOTSPOT_PEAK_HEIGHT * (HOTSPOT_AGE_DECAY ** age)
+                pt0, pt1, pt2 = float(point[0]), float(point[1]), float(point[2])
+                for row_start in range(0, H, CHUNK_ROWS):
+                    row_end = min(row_start + CHUNK_ROWS, H)
+                    px_c, py_c, pz_c = px[row_start:row_end], py[row_start:row_end], pz[row_start:row_end]
+                    cos_dist = np.clip(pt0*px_c + pt1*py_c + pt2*pz_c, -1, 1)
+                    ang_dist = np.arccos(cos_dist)
+                    volcanic_field[row_start:row_end] += (amplitude * np.exp(-(ang_dist / HOTSPOT_RADIUS) ** 2)).astype(DTYPE)
+
+        arc_stress = stress_smooth      # same heavy smoothing as the mountain belts (was radius-2, which kept the Voronoi edges)
+        del stress, plate_E, plate_W, plate_N, plate_S
+        arc_thresh = np.percentile(arc_stress, ARC_VOLCANO_PERCENTILE)
+        arc_candidates = arc_stress > arc_thresh
+        sparsity_roll = rng.random((H, W), dtype=DTYPE)
+        arc_mask = arc_candidates & (sparsity_roll > ARC_VOLCANO_SPARSITY)
+        arc_norm = np.clip(arc_stress / (arc_stress.max() + 1e-9), 0, 1)
+        arc_field = np.where(arc_mask, ARC_VOLCANO_WEIGHT * arc_norm, 0.0).astype(DTYPE)
+        volcanic_field += gaussian_filter(arc_field, sigma=ARC_VOLCANO_BLUR_SIGMA, mode='wrap').astype(DTYPE) * ARC_VOLCANO_BLUR_SIGMA
+        del arc_field
+        volcanic_field = gaussian_filter(volcanic_field, sigma=0.8, mode='wrap').astype(DTYPE)
+        del arc_stress, arc_candidates, arc_mask, sparsity_roll, arc_norm
+
+    # ── Continental + detail noise ───────────────────────────────────
+    noise_gen = VectorizedSimplexNoise(seed=seed)
+
+    def fbm_array(x, y, z, freq, octaves, persistence, lacunarity, chunk_rows=CHUNK_ROWS):
+        H_, W_ = x.shape
+        out = np.empty((H_, W_), dtype=DTYPE)
+        for row_start in range(0, H_, chunk_rows):
+            row_end = min(row_start + chunk_rows, H_)
+            xc, yc, zc = x[row_start:row_end], y[row_start:row_end], z[row_start:row_end]
+            total = np.zeros_like(xc, dtype=DTYPE)
+            amp, f, norm = 1.0, freq, 0.0
+            for _ in range(octaves):
+                total += noise_gen.noise3(xc * f, yc * f, zc * f) * amp
+                norm += amp
+                amp *= persistence
+                f *= lacunarity
+            out[row_start:row_end] = total / norm
+        return out
+
+    with progress.stage("Continental noise"):
+        drifted = age_myr is not None and age_myr != 0
+        if drifted:
+            # sample the crust where it was at age 0: continents move with their plates
+            qx, qy, qz = geotime.back_rotated_coords(px, py, pz, plate_id, euler_poles,
+                                                      angular_speeds, age_myr)
+        else:
+            qx, qy, qz = px, py, pz
+        continent_field = fbm_array(qx, qy, qz, CONTINENT_FREQ, CONTINENT_OCTAVES,
+                                    CONTINENT_PERSISTENCE, CONTINENT_LACUNARITY)
+        if drifted:
+            continent_field = box_blur(continent_field, 3)   # soften crust seams at plate boundaries
+        detail_field = fbm_array(qx, qy, qz, DETAIL_FREQ, DETAIL_OCTAVES,
+                                 DETAIL_PERSISTENCE, DETAIL_LACUNARITY)
+        del qx, qy, qz
+
+    # ── Altitude assembly ────────────────────────────────────────────
+    with progress.stage("Altitude assembly"):
+        altitude  = (PLATE_BASE_WEIGHT * plate_base[plate_id]).astype(DTYPE)
+        altitude += MOUNTAIN_WEIGHT * np.maximum(  stress_smooth, 0)
+        altitude -= RIFT_WEIGHT     * np.maximum(- stress_smooth, 0)
+        altitude += CONTINENT_NOISE_WEIGHT * continent_field
+        altitude += DETAIL_NOISE_WEIGHT * detail_field
+        altitude += volcanic_field
+        altitude  = box_blur(altitude, FINAL_SMOOTH_RADIUS)
+        altitude_pre_erosion = altitude.copy()
+        del continent_field, detail_field
+
+    # ── Thermal erosion ──────────────────────────────────────────────
+    with progress.stage("Thermal erosion"):
+        def thermal_erode(a, iterations, talus, rate):
+            a = a.copy()
+            for _ in range(iterations):
+                ae = np.roll(a, -1, axis=1); aw = np.roll(a, 1, axis=1)
+                an = shift_north(a);         asf = shift_south(a)
+                excess = (np.maximum(a - ae - talus, 0) + np.maximum(a - aw - talus, 0) +
+                          np.maximum(a - an - talus, 0) + np.maximum(a - asf - talus, 0))
+                a = a - rate * 0.25 * excess
+            return a
+
+        altitude = thermal_erode(altitude, THERMAL_EROSION_ITERATIONS,
+                                 THERMAL_TALUS_ANGLE, THERMAL_EROSION_RATE)
+
+        sea_level  = float(np.percentile(altitude, 100 * (1 - land_fraction)))
+        land_mask  = altitude > sea_level
+        ocean_mask = ~land_mask
+
+        land_alts = altitude[land_mask]
+        max_land_alt = land_alts.max() if len(land_alts) else sea_level + 1.0
+        alt_above_sea = np.maximum(altitude - sea_level, 0)
+        alt_above_sea_norm = (alt_above_sea / (max_land_alt - sea_level + 1e-9)).astype(DTYPE)
+
+    # ── Insolation ───────────────────────────────────────────────────
+    # Real daily-average top-of-atmosphere insolation formula from orbital
+    # mechanics (hour-angle integral of the solar zenith angle over a day).
+    with progress.stage("Insolation"):
+        tilt = np.radians(tilt_deg)
+        decl = {"summer_solstice": tilt, "winter_solstice": -tilt}.get(season, 0.0)
+
+        def daily_insolation(lat_arr, decl):
+            tan_decl = np.tan(decl) if abs(decl) > 1e-9 else 1e-12
+            x = np.clip(-np.tan(lat_arr) * tan_decl, -1, 1)
+            H_ang = np.arccos(x)
+            return (H_ang * np.sin(lat_arr) * np.sin(decl) +
+                    np.cos(lat_arr) * np.cos(decl) * np.sin(H_ang)) / np.pi
+
+        insolation = daily_insolation(lat_grid.astype(np.float64), decl).astype(DTYPE)
+        absorbed_forcing = np.clip(insolation, 0, None) * SOLAR_CONSTANT
+
+    # ── Climate solve (coupled) ───────────────────────────────────────
+    # A real, iteratively-coupled atmosphere/ocean climate model instead
+    # of independent hardcoded formulas:
+    #   1. Temperature relaxes toward a Budyko–Sellers radiative energy
+    #      balance (absorbed shortwave vs. linearized outgoing longwave),
+    #      plus heat diffusion and advection by the wind/current fields.
+    #   2. Pressure is derived from the resulting temperature field
+    #      (thermal lows over warm regions).
+    #   3. Wind is the geostrophic balance on that pressure field
+    #      (Coriolis vs. pressure-gradient force), with a frictional
+    #      ageostrophic term that turns air into lows (real convergence
+    #      zones emerge — e.g. an ITCZ — rather than a fixed band).
+    #   4. Ocean currents: Ekman transport (45° wind deflection) plus
+    #      wind-driven gyres from the linear Stommel equation
+    #      r*lap(psi) + beta*psi_x = curl(tau), solved directly (sparse LU)
+    #      with psi = 0 on coasts, giving westward-intensified gyres.
+    #   5. Steps 1–4 feed back into each other for several outer
+    #      iterations until the whole system has converged together.
+    # Everything above responds to THIS planet's actual insolation,
+    # tilt, season and geography — change any of those and the pattern
+    # that comes out changes too, instead of being fixed in advance.
+    with progress.stage("Climate solve (coupled)"):
+        # smooth sign(lat): a hard +/-1 flip made Ekman currents and coastal deflection jump at the equator
+        hemisphere_sign = np.tanh(np.sign(1.0) * lat_grid / np.radians(HEMISPHERE_SMOOTH_DEG)).astype(DTYPE)
+        base_u = (-WIND_BASE_ZONAL * np.cos(4 * lat_grid)).astype(DTYPE)
+        base_v = (-WIND_BASE_MERIDIONAL * np.tanh(lat_grid / np.radians(HEMISPHERE_SMOOTH_DEG)) * np.cos(4 * lat_grid)).astype(DTYPE)
+
+        grad_east, grad_north = grad_en(altitude)
+        slope_mag = np.sqrt(grad_east**2 + grad_north**2)
+        slope_norm = np.clip(slope_mag / (np.percentile(slope_mag, 95) + 1e-9), 0, 1).astype(DTYPE)
+        terrain_factor = alt_above_sea_norm * slope_norm
+
+        land_smooth = gaussian_filter(land_mask.astype(DTYPE), sigma=10, mode='wrap')
+        coast_n_east, coast_n_north = grad_en(land_smooth)
+        coast_n_mag = np.sqrt(coast_n_east**2 + coast_n_north**2) + 1e-9
+        coast_n_east_hat = (coast_n_east / coast_n_mag).astype(DTYPE)
+        coast_n_north_hat = (coast_n_north / coast_n_mag).astype(DTYPE)
+        # The unit normals exist everywhere offshore (even where the blurred-land gradient is ~0) and
+        # vanish abruptly at the 1e-9 floor, which drew straight-edged slabs of "deflected" current far
+        # from any coast. Weight the deflection by proximity: full strength within ~1 sigma of the shore.
+        coast_w = np.clip(coast_n_mag / 0.02, 0.0, 1.0).astype(DTYPE)
+        del land_smooth, coast_n_east, coast_n_north, coast_n_mag
+
+
+        # First guess: pure local radiative equilibrium, no transport yet.
+        T_c = ((absorbed_forcing * (1 - LAND_ALBEDO) - OLR_A) / OLR_B).astype(DTYPE)
+
+        u = np.zeros((H, W), dtype=DTYPE)
+        v = np.zeros((H, W), dtype=DTYPE)
+        current_u = np.zeros((H, W), dtype=DTYPE)
+        current_v = np.zeros((H, W), dtype=DTYPE)
+        psi = np.zeros((H, W), dtype=DTYPE)
+
+        # beta = planetary vorticity gradient (d(f)/d(north)) needed for
+        # the real Sverdrup relation between wind-stress curl and transport.
+        stommel_solve = make_stommel_solver(ocean_mask, lat.astype(np.float64))
+
+        # ---- physical-unit heat diffusion (conservative, resolution independent) ----
+        # The old diffusion was a 5-px blur in PIXEL units (resolution dependent,
+        # ~1e-4 of a physical D). Here C*dT/dt = D*lap(T) is solved per step as
+        #   zonal : exact Gaussian along each parallel (FFT, width sigma/cos(lat))
+        #   merid : backward-Euler finite-volume diffusion, (1/cos)d/dphi(cos dT/dphi),
+        #           tridiagonal solve, zero flux through the poles. Total
+        #           area-weighted heat is conserved exactly (no spurious cooling).
+        from scipy.linalg import solve_banded
+        _cos_z = np.maximum(np.cos(lat.astype(np.float64)), 1e-3)
+        _m_zonal = np.fft.rfftfreq(W, d=1.0 / W)
+        _dphi = np.pi / H
+        _c_i = np.cos(lat.astype(np.float64))
+        _c_half = np.sin(np.arange(H + 1) * _dphi)
+        def _merid_bands(kappa):
+            lo = -kappa * _c_half[:-1] / (_c_i * _dphi ** 2)       # coupling to row i-1 (north)
+            up = -kappa * _c_half[1:] / (_c_i * _dphi ** 2)        # coupling to row i+1 (south)
+            ab = np.zeros((3, H))
+            ab[1] = 1.0 - lo - up
+            ab[0, 1:] = up[:-1]
+            ab[2, :-1] = lo[1:]
+            return ab
+        def _diffuse_one(T, sg, kappa, ab):
+            A = np.fft.rfft(T, axis=1)
+            A *= np.exp(-0.5 * (_m_zonal[None, :] * sg / _cos_z[:, None]) ** 2)
+            z = np.fft.irfft(A, n=W, axis=1)
+            return solve_banded((1, 1), ab, z).astype(DTYPE)
+        # Steady-state solve with LOCAL pseudo-time stepping (dt_i = eps * C_i): every term is
+        # divided by the per-pixel heat capacity, so dt/C = eps everywhere (heat capacity cancels
+        # at equilibrium; using one global dt would make land and ocean converge to different
+        # fixed points through splitting error). Implicit in the OLR term => stable.
+        _eps = CLIMATE_PSEUDO_STEP
+        _kappa = CLIMATE_DIFFUSIVITY * _eps                      # rad^2 of diffusion per step
+        _sigma = float(np.sqrt(2 * _kappa))
+        _ab = _merid_bands(_kappa)
+        implicit_den = np.float32(1.0 + _eps * OLR_B)
+        albedo_base = np.where(ocean_mask, OCEAN_ALBEDO, LAND_ALBEDO).astype(DTYPE)
+
+        # equatorial band: geostrophy is invalid, so a prescribed trade wind is blended in
+        _lat_deg = np.degrees(lat.astype(np.float64))[:, None] * np.ones((1, W))
+        _t = np.clip((np.abs(_lat_deg) - EQ_TRADE_BAND_DEG) / EQ_TRADE_BLEND_DEG, 0.0, 1.0)
+        eq_weight = (1.0 - _t * _t * (3.0 - 2.0 * _t)).astype(DTYPE)          # 1 at equator -> 0 poleward
+        trade_u = (-TRADE_WIND_SPEED * np.ones((H, W))).astype(DTYPE)
+        trade_v = (-0.15 * TRADE_WIND_SPEED * np.sign(_lat_deg)).astype(DTYPE)  # slight equatorward drift
+        outside_eq = np.abs(_lat_deg) > (EQ_TRADE_BAND_DEG + EQ_TRADE_BLEND_DEG)
+        del _lat_deg, _t
+
+        # Wind turbulence doesn't depend on anything the coupling loop changes,
+        # so evaluate the 6-octave noise field exactly once.
+        wind_noise = fbm_array(px*1.7, py*1.7, pz*1.7, WIND_NOISE_FREQ, WIND_NOISE_OCTAVES,
+                                WIND_NOISE_PERSISTENCE, WIND_NOISE_LACUNARITY)
+        # independent field for v (the same field in u and v biased turbulence diagonally)
+        wind_noise_v = fbm_array(px*1.7 + 7.3, py*1.7 - 3.1, pz*1.7 + 5.9, WIND_NOISE_FREQ, WIND_NOISE_OCTAVES,
+                                  WIND_NOISE_PERSISTENCE, WIND_NOISE_LACUNARITY)
+        _g_mag = np.sqrt(grad_east**2 + grad_north**2) + 1e-9
+        slope_dir_e = (grad_east / _g_mag).astype(DTYPE)     # unit upslope direction
+        slope_dir_n = (grad_north / _g_mag).astype(DTYPE)
+        del _g_mag
+
+        for _outer in range(climate_passes):
+            # --- Budyko–Sellers energy balance, implicit pseudo-time stepping ---
+            # radiation + advection: implicit in the OLR term (unconditionally
+            # stable), per-pixel heat capacity for EVERY term (ocean included);
+            # then diffusion as an exact Gaussian heat-kernel step per surface type.
+            for _inner in range(CLIMATE_INNER_EBM_STEPS):
+                # smooth ice-albedo ramp (no hard threshold -> no polar runaway / seam)
+                f_ice = np.clip((ICE_ONSET_C - T_c) / ICE_TRANSITION_C, 0.0, 1.0).astype(DTYPE)
+                albedo = ((1.0 - f_ice) * albedo_base + f_ice * ICE_ALBEDO).astype(DTYPE)
+                # advective heat flux from the current wind/current guess
+                dT_east, dT_north = grad_en(T_c)
+                advect_atmos = -(u * dT_east + v * dT_north) * ADVECTION_COUPLING_ATMOS
+                advect_ocean = -(current_u * dT_east + current_v * dT_north) * ADVECTION_COUPLING_OCEAN
+                advect_ocean = (advect_ocean * ocean_mask).astype(DTYPE)
+                F = absorbed_forcing * (1 - albedo) - OLR_A + advect_atmos + advect_ocean
+                T_c = ((T_c + _eps * F) / implicit_den).astype(DTYPE)
+                T_c = _diffuse_one(T_c, _sigma, _kappa, _ab)
+
+            # --- pressure from temperature: real thermal-low mechanism ---
+            pressure = box_blur((-PRESSURE_COUPLING * (T_c - T_c.mean())).astype(DTYPE), 3)
+
+            # --- geostrophic + frictional wind ---
+            u_g, v_g = geostrophic_wind(pressure, coriolis_f, metric_rows)
+            u, v = ageostrophic_turn(u_g, v_g, FRICTION_TURN_DEG * hemisphere_sign, FRICTION_STRENGTH)
+            wind_mag = np.sqrt(u * u + v * v)
+            # scale from the extratropics only, so near-equatorial (f -> 0) winds
+            # cannot set the normalisation and wash out the mid-latitude circulation
+            wind_scale = np.percentile(wind_mag[outside_eq], 98) + 1e-9
+            u, v = (u / wind_scale).astype(DTYPE), (v / wind_scale).astype(DTYPE)
+            u = np.clip(u, -3.0, 3.0); v = np.clip(v, -3.0, 3.0)
+            u = (WIND_PRESSURE_WEIGHT * u + base_u).astype(DTYPE)
+            v = (WIND_PRESSURE_WEIGHT * v + base_v).astype(DTYPE)
+            u = ((1 - eq_weight) * u + eq_weight * trade_u).astype(DTYPE)
+            v = ((1 - eq_weight) * v + eq_weight * trade_v).astype(DTYPE)
+
+            # small-scale turbulence (field precomputed once above the loop)
+            u = u + WIND_TURBULENCE_AMP * wind_noise
+            v = v + WIND_TURBULENCE_AMP * wind_noise_v
+
+            # Orography acts on the wind that's already there: a fraction of the
+            # upslope component is removed (blocking) and a fraction of it is
+            # turned along the contours (deflection). Both scale with the LOCAL
+            # wind speed, so mountains can bend the circulation but never
+            # overwrite it the way an additive offset could.
+            upslope = np.clip(u * slope_dir_e + v * slope_dir_n, 0, None)
+            block = OROGRAPHIC_BLOCKING * terrain_factor
+            orographic_turn = OROGRAPHIC_DEFLECTION * terrain_factor
+            u = u - block * upslope * slope_dir_e + orographic_turn * upslope * (-slope_dir_n) * hemisphere_sign
+            v = v - block * upslope * slope_dir_n + orographic_turn * upslope * ( slope_dir_e) * hemisphere_sign
+            del upslope, block, orographic_turn
+            u = box_blur(u, WIND_OROGRAPHIC_SMOOTH_RADIUS)
+            v = box_blur(v, WIND_OROGRAPHIC_SMOOTH_RADIUS)
+
+            # --- wind stress on the ocean ---
+            wind_mag = np.sqrt(u * u + v * v)
+            tau_u = (AIR_DENSITY * WIND_STRESS_CD * wind_mag * u * ocean_mask).astype(DTYPE)
+            tau_v = (AIR_DENSITY * WIND_STRESS_CD * wind_mag * v * ocean_mask).astype(DTYPE)
+
+            # --- Ekman transport: real ~45 deg surface deflection of wind stress ---
+            ek_angle = np.radians(EKMAN_DEFLECTION_DEG) * hemisphere_sign
+            cs, sn = np.cos(ek_angle), np.sin(ek_angle)
+            ekman_u = (tau_u * cs + tau_v * sn) * ocean_mask
+            ekman_v = (-tau_u * sn + tau_v * cs) * ocean_mask
+
+            # --- wind-driven gyres: Stommel balance (friction + beta) ---
+            _, dtau_u_n = grad_en(tau_u)
+            dtau_v_e, _ = grad_en(tau_v)
+            curl_tau = (dtau_v_e - dtau_u_n).astype(DTYPE)
+            sverdrup_forcing = (curl_tau * ocean_mask).astype(DTYPE)
+            if ocean_mask.any():
+                lo, hi = np.percentile(sverdrup_forcing[ocean_mask], [1, 99])
+                sverdrup_forcing = np.clip(sverdrup_forcing, lo, hi)
+            psi = stommel_solve(sverdrup_forcing)          # Stommel gyre streamfunction
+            dpsi_e, dpsi_n = grad_en(psi)
+            gyre_u = (-dpsi_n * ocean_mask).astype(DTYPE)
+            gyre_v = ( dpsi_e * ocean_mask).astype(DTYPE)
+
+            current_u = (CURRENT_WIND_COUPLING * ekman_u + CURRENT_GYRE_COUPLING * gyre_u).astype(DTYPE)
+            current_v = (CURRENT_WIND_COUPLING * ekman_v + CURRENT_GYRE_COUPLING * gyre_v).astype(DTYPE)
+
+            # coastal deflection: currents run along coasts, not through them
+            for _ in range(max(1, CURRENT_RELAX_ITERATIONS // climate_passes)):
+                into_land = np.clip(current_u*coast_n_east_hat + current_v*coast_n_north_hat, 0, None) * coast_w
+                tangent_east  = -coast_n_north_hat * hemisphere_sign
+                tangent_north =  coast_n_east_hat  * hemisphere_sign
+                current_u = np.where(ocean_mask, current_u - into_land*coast_n_east_hat + into_land*tangent_east, 0.0).astype(DTYPE)
+                current_v = np.where(ocean_mask, current_v - into_land*coast_n_north_hat + into_land*tangent_north, 0.0).astype(DTYPE)
+            current_u = box_blur(current_u, 2)
+            current_v = box_blur(current_v, 2)
+
+            if ocean_mask.any():
+                cmag = np.sqrt(current_u**2 + current_v**2)
+                ccap = np.percentile(cmag[ocean_mask], 98) + 1e-9
+                current_u = (current_u / ccap).astype(DTYPE)
+                current_v = (current_v / ccap).astype(DTYPE)
+
+        T_sea_level_c = T_c  # pre-lapse, sea-level-equivalent temperature
+        del slope_norm, terrain_factor, dT_east, dT_north, advect_atmos, advect_ocean, stommel_solve
+        del pressure, u_g, v_g, tau_u, tau_v, ekman_u, ekman_v
+        del curl_tau, sverdrup_forcing, dpsi_e, dpsi_n, gyre_u, gyre_v
+
+    # ── Precipitation ────────────────────────────────────────────────
+    with progress.stage("Precipitation"):
+        P_lat = 0.5 + 0.5 * np.cos(6 * lat_grid)
+
+        ocean_img = Image.fromarray((ocean_mask * 255).astype(np.uint8))
+        coast_prox = np.array(ocean_img.filter(ImageFilter.GaussianBlur(radius=25))
+                              ).astype(DTYPE) / 255.0
+
+        wind_mag = np.sqrt(u*u + v*v) + 1e-9
+        u_hat = u / wind_mag
+        v_hat = v / wind_mag
+
+        upwind_ocean = np.zeros((H, W), dtype=DTYPE)
+        upwind_alt = np.zeros((H, W), dtype=DTYPE)
+        for d in (15, 30, 50, 75):
+            di = np.round(u_hat * d).astype(np.int32)
+            dj = -np.round(v_hat * d).astype(np.int32)
+            ii = (np.arange(W, dtype=np.int32)[None, :] + di) % W
+            jj = np.clip(np.arange(H, dtype=np.int32)[:, None] + dj, 0, H-1)
+            upwind_ocean += ocean_mask[jj, ii].astype(DTYPE)
+            upwind_alt += alt_above_sea_norm[jj, ii]
+        upwind_ocean /= 4.0
+        upwind_alt /= 4.0
+        del di, dj, ii, jj
+
+        windward_lift = np.clip(u_hat*grad_east + v_hat*grad_north, 0, None) * alt_above_sea_norm
+        rain_shadow = np.clip(1.0 - 1.4*upwind_alt, 0.15, 1.0)
+
+        precipitation = P_lat * (0.3 + 0.4*coast_prox + 0.3*upwind_ocean)
+        precipitation = precipitation * rain_shadow + 0.5*windward_lift
+        precipitation = np.clip(precipitation, 0, 1).astype(DTYPE)
+        del wind_mag, u_hat, v_hat, P_lat, windward_lift, rain_shadow
+        del upwind_ocean, upwind_alt, grad_east, grad_north
+        del coast_n_east_hat, coast_n_north_hat
+
+    # ── Flow routing ─────────────────────────────────────────────────
+    with progress.stage("Flow routing"):
+        N = H * W
+        rows2d, cols2d = np.indices((H, W), dtype=np.int32)
+        cols_e = (cols2d + 1) % W
+        cols_w = (cols2d - 1) % W
+        half_ = W // 2
+        # cross-pole neighbours: the cell "north" of row 0 is row 0 on the far meridian
+        rows_n = np.where(rows2d == 0, 0, rows2d - 1)
+        sh_n = np.where(rows2d == 0, half_, 0)
+        rows_s = np.where(rows2d == H - 1, H - 1, rows2d + 1)
+        sh_s = np.where(rows2d == H - 1, half_, 0)
+        cols_n, cols_ne, cols_nw = (cols2d + sh_n) % W, (cols_e + sh_n) % W, (cols_w + sh_n) % W
+        cols_s, cols_se, cols_sw = (cols2d + sh_s) % W, (cols_e + sh_s) % W, (cols_w + sh_s) % W
+
+        # physical neighbour distances on the sphere (E-W shrinks as cos(lat))
+        d_ew = (np.maximum(np.cos(lat.astype(np.float64)), COS_LAT_MIN) * (2 * np.pi / W))[:, None]
+        d_ns = np.pi / H
+        d_diag = np.sqrt(d_ew ** 2 + d_ns ** 2)
+        directions = [
+            (rows2d, cols_e, d_ew), (rows2d, cols_w, d_ew),
+            (rows_n, cols_n, d_ns), (rows_s, cols_s, d_ns),
+            (rows_n, cols_ne, d_diag), (rows_n, cols_nw, d_diag),
+            (rows_s, cols_se, d_diag), (rows_s, cols_sw, d_diag),
+        ]
+
+        best_slope = np.zeros((H, W), dtype=np.float64)   # steepest descent, distance-weighted
+        best_row = rows2d.copy()
+        best_col = cols2d.copy()
+        for rr, cc, dist in directions:
+            slope = (altitude - altitude[rr, cc]) / dist
+            better = slope > best_slope
+            best_slope = np.where(better, slope, best_slope)
+            best_row = np.where(better, rr, best_row).astype(np.int32)
+            best_col = np.where(better, cc, best_col).astype(np.int32)
+
+        target_2d = best_row * W + best_col
+        flat_self = rows2d * W + cols2d
+        target_2d[ocean_mask] = flat_self[ocean_mask]
+        del best_slope, best_row, best_col, rows_n, rows_s, cols_e, cols_w, cols_n, cols_ne, cols_nw, cols_s, cols_se, cols_sw, sh_n, sh_s
+
+        alt_flat = altitude.ravel()
+        land_flat = land_mask.ravel()
+        precip_flat = precipitation.ravel()
+        target = target_2d.ravel()
+        flat_ids = flat_self.ravel()
+        del rows2d, cols2d, flat_self
+
+        accum = (precip_flat * land_flat).astype(DTYPE)
+        order = np.argsort(-alt_flat).astype(np.int32)
+        tgt = target
+        acc = accum
+        for idx in order:
+            t = tgt[idx]
+            if t != idx:
+                acc[t] += acc[idx]
+        del order
+
+        accum_2d = acc.reshape(H, W).astype(DTYPE)
+
+        river_thresh = np.percentile(acc[land_flat], RIVER_PERCENTILE) if land_flat.any() else np.inf
+        river_mask = land_mask & (accum_2d > river_thresh)
+
+    # ── Lakes ────────────────────────────────────────────────────────
+    with progress.stage("Lakes"):
+        sink_mask_flat = land_flat & (tgt == flat_ids)
+        sink_indices = np.flatnonzero(sink_mask_flat)
+        lake_mask = np.zeros(N, dtype=bool)
+        if len(sink_indices) > 0:
+            sink_accum = acc[sink_indices]
+            lake_accum_thresh = np.percentile(acc[land_flat], LAKE_MIN_ACCUM_PERCENTILE)
+            qualifying = sink_indices[sink_accum > lake_accum_thresh]
+            qualifying = qualifying[np.argsort(-acc[qualifying])][:MAX_LAKES]
+
+            for seed_idx in qualifying:
+                level = alt_flat[seed_idx] + LAKE_BASE_DEPTH + LAKE_ACCUM_SCALE * np.log1p(acc[seed_idx])
+                visited = {int(seed_idx)}
+                queue = deque([int(seed_idx)])
+                touches_coast = False
+                while queue and len(visited) < LAKE_MAX_CELLS:
+                    cur = queue.popleft()
+                    r, cc_ = divmod(cur, W)
+                    nbs = [r*W + (cc_-1) % W, r*W + (cc_+1) % W]
+                    if r > 0: nbs.append((r-1)*W + cc_)
+                    if r < H-1: nbs.append((r+1)*W + cc_)
+                    for nb in nbs:
+                        if not land_flat[nb]:
+                            touches_coast = True
+                            continue
+                        if nb not in visited and alt_flat[nb] <= level:
+                            visited.add(nb)
+                            queue.append(nb)
+                    if touches_coast:
+                        break
+                if not touches_coast:
+                    for i in visited:
+                        lake_mask[i] = True
+
+        lake_mask = lake_mask.reshape(H, W)
+        river_mask = river_mask & ~lake_mask
+
+    # ── Hydraulic erosion ────────────────────────────────────────────
+    with progress.stage("Hydraulic erosion"):
+        erosion_amount = HYDRAULIC_EROSION_STRENGTH * np.log1p(accum_2d) / np.log1p(accum_2d.max() + 1e-9)
+        altitude = (altitude - erosion_amount * land_mask).astype(DTYPE)
+        erosion_delta = altitude_pre_erosion - altitude
+
+        sea_level  = float(np.percentile(altitude, 100 * (1 - land_fraction)))
+        land_mask  = altitude > sea_level
+        ocean_mask = ~land_mask
+        lake_mask = lake_mask & land_mask
+        river_mask = river_mask & land_mask
+
+        land_alts = altitude[land_mask]
+        max_land_alt = land_alts.max() if len(land_alts) else sea_level + 1.0
+        alt_above_sea = np.maximum(altitude - sea_level, 0)
+        alt_above_sea_norm = (alt_above_sea / (max_land_alt - sea_level + 1e-9)).astype(DTYPE)
+
+    # ── Temperature (lapse) ──────────────────────────────────────────
+    # Apply the real atmospheric lapse rate to the converged sea-level
+    # temperature field using the FINAL post-erosion elevation, then
+    # normalize for the biome thresholds below.
+    with progress.stage("Temperature (lapse)"):
+        elevation_km = (alt_above_sea_norm * MAX_ELEV_KM * land_mask).astype(DTYPE)
+        temperature_c = (T_sea_level_c - LAPSE_RATE_C_PER_KM * elevation_km).astype(DTYPE)
+        # Fixed absolute scale (not min-max): a cold planet and a warm planet no
+        # longer produce the same biome map. 0.15/0.30/0.45/0.65 == -15/-5/5/18 C.
+        temperature = np.clip((temperature_c - TEMP_NORM_MIN_C) / (TEMP_NORM_MAX_C - TEMP_NORM_MIN_C), 0, 1).astype(DTYPE)
+        del elevation_km, temperature_c
+
+    # ── Biomes ───────────────────────────────────────────────────────
+    with progress.stage("Biomes"):
+        biome_img = np.zeros((H, W, 3), dtype=np.uint8)
+
+        depth = np.clip((sea_level - altitude) / (sea_level - altitude.min() + 1e-9), 0, 1)
+        biome_img[..., 0] = np.where(ocean_mask, (5  * (1 - depth)).astype(np.uint8), 0)
+        biome_img[..., 1] = np.where(ocean_mask, (40 * (1 - depth)).astype(np.uint8), 0)
+        biome_img[..., 2] = np.where(ocean_mask, (90 + 140 * (1 - depth)).astype(np.uint8), 0)
+
+        land = land_mask
+        T = temperature
+        P = precipitation
+
+        biome_img[land] = (230, 200, 130)
+
+        m = land & (T < 0.15);                        biome_img[m] = (240, 240, 255)
+        m = land & (T >= 0.15) & (T < 0.30);          biome_img[m] = (170, 170, 150)
+
+        m = land & (T >= 0.30) & (T < 0.45)
+        biome_img[m & (P >  0.4)] = ( 30,  80,  50)
+        biome_img[m & (P <= 0.4)] = (140, 130, 110)
+
+        m = land & (T >= 0.45) & (T < 0.65)
+        biome_img[m & (P >  0.6)] = ( 30, 110,  70)
+        biome_img[m & (P >  0.35) & (P <= 0.6)] = ( 70, 130,  60)
+        biome_img[m & (P >  0.15) & (P <= 0.35)] = (150, 180,  80)
+        biome_img[m & (P <= 0.15)] = (200, 180, 120)
+
+        m = land & (T >= 0.65)
+        biome_img[m & (P >  0.6)] = ( 20, 130,  40)
+        biome_img[m & (P >  0.35) & (P <= 0.6)] = (180, 160,  70)
+        biome_img[m & (P >  0.15) & (P <= 0.35)] = (200, 190, 100)
+
+        biome_img[lake_mask] = (40, 110, 190)
+        river_strength = np.clip(np.log1p(accum_2d) / np.log1p(accum_2d.max() + 1e-9), 0, 1)
+        river_color = np.array([30, 90, 170])
+        blend = (river_strength[..., None] * 0.6 + 0.4)
+        biome_img[river_mask] = (biome_img[river_mask] * (1 - blend[river_mask]) +
+                                  river_color * blend[river_mask]).astype(np.uint8)
+
+    # ── Render outputs ───────────────────────────────────────────────
+    with progress.stage("Render outputs"):
+        p = output_prefix
+
+        def emit(path):
+            written.append(path)
+
+        # ── Optional mask outputs (nearest-neighbour reprojected later) ──
+        if cfg.output_land_mask:
+            lm_path = f"{p}_00_land_mask.png"
+            Image.fromarray(np.where(land_mask, 255, 0).astype(np.uint8)).save(lm_path)
+            emit(lm_path)
+            binary_outputs.add(lm_path)
+
+        if cfg.output_ocean_mask:
+            om_path = f"{p}_00_ocean_mask.png"
+            Image.fromarray(np.where(ocean_mask, 255, 0).astype(np.uint8)).save(om_path)
+            emit(om_path)
+            binary_outputs.add(om_path)
+
+        save_gray(altitude, f"{p}_01_altitude.png"); emit(f"{p}_01_altitude.png")
+
+        plate_colors = rng.integers(60, 240, size=(num_plates, 3)).astype(np.uint8)
+        Image.fromarray(plate_colors[plate_id]).save(f"{p}_02_plates.png")
+        emit(f"{p}_02_plates.png")
+
+        vel_east  = vel_x*east_x + vel_y*east_y
+        vel_north = vel_x*north_x + vel_y*north_y + vel_z*north_z
+        save_vector_field(vel_east, vel_north, f"{p}_03_plate_motion.png")
+        emit(f"{p}_03_plate_motion.png")
+        del vel_x, vel_y, vel_z, vel_east, vel_north
+
+        save_gray(insolation, f"{p}_04_light.png"); emit(f"{p}_04_light.png")
+        save_vector_field(u, v, f"{p}_05_winds.png"); emit(f"{p}_05_winds.png")
+        save_gray(temperature,   f"{p}_06_temperature.png"); emit(f"{p}_06_temperature.png")
+        save_gray(precipitation, f"{p}_07_precipitation.png"); emit(f"{p}_07_precipitation.png")
+        Image.fromarray(biome_img).save(f"{p}_08_biomes.png"); emit(f"{p}_08_biomes.png")
+
+        alt_norm = (altitude - altitude.min()) / (altitude.max() - altitude.min() + 1e-9)
+        shade = 0.65 + 0.35 * alt_norm
+        combined = np.clip(biome_img.astype(np.float32) * shade[..., None], 0, 255).astype(np.uint8)
+        Image.fromarray(combined).save(f"{p}_09_combined.png"); emit(f"{p}_09_combined.png")
+
+        save_gray(erosion_delta, f"{p}_10_erosion.png"); emit(f"{p}_10_erosion.png")
+
+        hydro_img = np.zeros((H, W, 3), dtype=np.uint8)
+        hydro_img[ocean_mask] = (15, 25, 60)
+        hydro_img[land_mask] = (60, 55, 45)
+        hydro_img[river_mask] = (60, 140, 230)
+        hydro_img[lake_mask] = (40, 110, 190)
+        Image.fromarray(hydro_img).save(f"{p}_11_hydrology.png"); emit(f"{p}_11_hydrology.png")
+
+        save_vector_field(current_u, current_v, f"{p}_12_currents.png", mask=ocean_mask)
+        emit(f"{p}_12_currents.png")
+
+        volcanic_display = np.clip(volcanic_field, 0, None)
+        volcanic_display = (volcanic_display / (volcanic_display.max() + 1e-9)) ** 0.4
+        Image.fromarray((volcanic_display * 255).astype(np.uint8)).save(f"{p}_13_volcanism.png")
+        emit(f"{p}_13_volcanism.png")
+
+    # ── GLB export (optional) ──────────────────────────────────────────
+    if cfg.output_glb:
+        with progress.stage("GLB export"):
+            depth_norm = np.clip((sea_level - altitude) / (sea_level - altitude.min() + 1e-9), 0, 1)
+            relief_norm = np.where(land_mask, alt_above_sea_norm, -depth_norm).astype(DTYPE)
+            glb_path = f"{output_prefix}.glb"
+            export_glb(relief_norm, combined, glb_path,
+                       lon_segments=cfg.glb_lon_segments,
+                       lat_segments=cfg.glb_lat_segments,
+                       relief_scale=cfg.glb_relief_scale)
+            written.append(glb_path)
+            del depth_norm, relief_norm
+    else:
+        progress.skip()
+
+    # ── Mineral resources (optional) ─────────────────────────────────
+    resource_layers = []
+    if cfg.gen_resources:
+        with progress.stage("Mineral resources"):
+            _smooth_alt_for_slope = box_blur(altitude, 8)
+            _ge, _gn = grad_en(_smooth_alt_for_slope)
+            slope_smooth = np.sqrt(_ge**2 + _gn**2)
+            del _smooth_alt_for_slope, _ge, _gn
+
+            slope_flat   = norm01(slope_smooth)
+            flatness     = (1.0 - slope_flat).astype(DTYPE)
+            convergent   = np.clip(stress_smooth, 0, None).astype(DTYPE)
+            volcanic_pos = norm01(np.clip(volcanic_field, 0, None))
+            accum_log    = norm01(np.log1p(accum_2d))
+            erosion_pos  = norm01(np.clip(erosion_delta, 0, None))
+            coast_norm   = norm01(coast_prox)
+            stable_int   = norm01(-np.abs(stress_smooth))
+            low_elev     = (1.0 - alt_above_sea_norm).astype(DTYPE)
+            del slope_smooth
+
+            p = output_prefix
+
+            # Gold
+            gold_vein   = norm01(convergent * (0.5 + 0.5 * volcanic_pos))
+            gold_placer = norm01(accum_log * erosion_pos)
+            gold_score  = np.clip(0.70 * gold_vein + 0.55 * gold_placer, 0, 1) * land_mask
+            gold_deposits = pick_deposits(gold_score, land_mask, 99.0)
+            save_gray(gold_score, f"{p}_15_gold.png"); written.append(f"{p}_15_gold.png")
+            del gold_placer, gold_vein, gold_score
+
+            # Silver
+            silver_score = np.clip(0.85 * norm01(convergent) + 0.35 * volcanic_pos, 0, 1) * land_mask
+            silver_deposits = pick_deposits(silver_score, land_mask, 97.0)
+            save_gray(silver_score, f"{p}_16_silver.png"); written.append(f"{p}_16_silver.png")
+            del silver_score
+
+            # Platinum
+            platinum_score = (volcanic_pos * (0.4 + 0.6 * stable_int)).astype(DTYPE) * land_mask
+            platinum_deposits = pick_deposits(platinum_score, land_mask, 99.5)
+            save_gray(platinum_score, f"{p}_17_platinum.png"); written.append(f"{p}_17_platinum.png")
+            del platinum_score
+
+            # Iron
+            iron_bif      = flatness * stable_int * land_mask
+            iron_magmatic = 0.60 * volcanic_pos * land_mask
+            iron_score    = np.clip(iron_bif + iron_magmatic, 0, 1) * land_mask
+            iron_deposits = pick_deposits(iron_score, land_mask, 95.0)
+            save_gray(iron_score, f"{p}_18_iron.png"); written.append(f"{p}_18_iron.png")
+            del iron_bif, iron_magmatic, iron_score
+
+            # Coal
+            temp_band  = np.clip(1.0 - np.abs(temperature - 0.45) * 2.2, 0, 1).astype(DTYPE)
+            coal_score = (temp_band * norm01(precipitation) * flatness * low_elev) * land_mask
+            coal_deposits = pick_deposits(coal_score, land_mask, 97.0)
+            save_gray(coal_score, f"{p}_19_coal.png"); written.append(f"{p}_19_coal.png")
+            del temp_band, coal_score
+
+            # Oil / Gas
+            oil_onshore  = coast_norm * flatness * stable_int * land_mask
+            oil_offshore = coast_norm * flatness * ocean_mask * 0.70
+            oil_score    = np.clip(oil_onshore + oil_offshore, 0, 1)
+            any_surface  = ocean_mask | land_mask
+            oil_deposits = pick_deposits(oil_score, any_surface, 97.0)
+            save_gray(oil_score, f"{p}_20_oil_gas.png"); written.append(f"{p}_20_oil_gas.png")
+            del oil_onshore, oil_offshore, oil_score
+
+            # Bauxite
+            tropical = np.clip((temperature - 0.65) / 0.35, 0, 1).astype(DTYPE)
+            wet      = np.clip((precipitation - 0.6) / 0.4, 0, 1).astype(DTYPE)
+            bauxite_score = (tropical * wet * flatness) * land_mask
+            bauxite_deposits = pick_deposits(bauxite_score, land_mask, 96.0)
+            save_gray(bauxite_score, f"{p}_21_bauxite.png"); written.append(f"{p}_21_bauxite.png")
+            del tropical, wet, bauxite_score
+
+            resource_layers = [
+                ("Gold",     (255, 200,  40), gold_deposits),
+                ("Silver",   (200, 200, 215), silver_deposits),
+                ("Platinum", (215, 220, 235), platinum_deposits),
+                ("Iron",     (185,  75,  50), iron_deposits),
+                ("Coal",     ( 55,  50,  50), coal_deposits),
+                ("Oil/Gas",  ( 95,  65,  35), oil_deposits),
+                ("Bauxite",  (230, 130,  65), bauxite_deposits),
+            ]
+
+            del slope_flat, flatness, convergent, volcanic_pos, accum_log
+            del erosion_pos, coast_norm, stable_int, low_elev
+
+        # ── Combined resource overlay ───────────────────────────────
+        with progress.stage("Resource overlay"):
+            resource_img = (combined.astype(np.float32) * 0.55).astype(np.uint8)
+            for _name, _color, _mask in resource_layers:
+                resource_img[_mask] = _color
+
+            add_resource_legend(resource_img,
+                                [(n, col) for n, col, _ in resource_layers],
+                                f"{output_prefix}_22_resources.png")
+            written.append(f"{output_prefix}_22_resources.png")
+    else:
+        progress.skip()
+        progress.skip()
+
+    # ── Tameable animals (optional; lives in fauna.py) ───────────────
+    fauna_centers = []
+    if cfg.gen_fauna:
+        with progress.stage("Tameable fauna"):
+            import fauna
+            biome_id = fauna.classify_biomes(land_mask, temperature, precipitation)
+            river_near = np.clip(box_blur(river_mask.astype(DTYPE), 4) * 9.0, 0, 1)
+            fauna_layers, fauna_centers = fauna.place_domesticates(
+                seed, px, py, pz, biome_id, temperature, alt_above_sea_norm, river_near,
+                np.clip(coast_prox, 0, 1), land_mask)
+            if fauna_layers:
+                fauna_img = fauna.render_overlay(biome_img, fauna_layers, fauna_centers)
+                add_resource_legend(fauna_img, [(n, col) for n, col, _ in fauna_layers],
+                                    f"{output_prefix}_26_fauna.png", title="Tameable animals")
+                written.append(f"{output_prefix}_26_fauna.png")
+                fj = f"{output_prefix}_fauna.json"
+                with open(fj, "w") as f:
+                    json.dump(dict(seed=int(seed), centers=fauna_centers), f, indent=1)
+                written.append(fj)
+                # animals are one more resource for the geopolitics layer
+                resource_layers = list(resource_layers) + fauna_layers
+            del biome_id, river_near
+    else:
+        progress.skip()
+
+    # ── Geopolitical agent-based layer (optional; lives in geopolitics.py) ──
+    if cfg.enable_geopolitics:
+        import types
+        import geopolitics
+        _ctx = types.SimpleNamespace(
+            W=W, H=H, px=px, py=py, pz=pz, rng=rng, seed=seed, output_prefix=output_prefix,
+            written=written, land_mask=land_mask, ocean_mask=ocean_mask, temperature=temperature,
+            precipitation=precipitation, alt_above_sea_norm=alt_above_sea_norm,
+            river_mask=river_mask, coast_prox=coast_prox, resource_layers=resource_layers)
+        geo_ledger = geopolitics.run_geopolitics_stage(cfg, progress, _ctx)
+    else:
+        progress.skip()
+        progress.skip()
+        progress.skip()
+
+    # ── Projection args (shared by all projection calls) ─────────────
+    proj_kwargs: Dict[str, Any] = {}
+    if cfg.projection == "orthographic":
+        proj_kwargs["center_lat"] = cfg.ortho_center_lat
+        proj_kwargs["center_lon"] = cfg.ortho_center_lon
+
+    # ── Reprojection / graticule (single-pass precomputed geometry) ──
+    needs_reprojection = (cfg.projection != "equirectangular")
+    needs_graticule    = (cfg.graticule_deg > 0)
+
+    if needs_reprojection or needs_graticule:
+        stage_name = (f"Reproject → {cfg.projection}" if needs_reprojection
+                      else f"Graticule ({cfg.graticule_deg:g}\u00b0)")
+        with progress.stage(stage_name):
+            # Precompute geometry exactly once.
+            if needs_reprojection:
+                pre_bilinear = precompute_reprojection(
+                    cfg.projection, W, H, W, nearest=False, **proj_kwargs)
+                pre_nearest = (precompute_reprojection(
+                    cfg.projection, W, H, W, nearest=True, **proj_kwargs)
+                               if binary_outputs else None)
+                lon_g = pre_bilinear["lon_g"]
+                lat_g = pre_bilinear["lat_g"]
+                valid = pre_bilinear["valid"]
+            else:
+                pre_bilinear = pre_nearest = None
+                lon_g, lat_g, valid = _grid_equirect(W, H)
+
+            # Precompute graticule masks + labels exactly once.
+            if needs_graticule:
+                grat_mask, grat_labels = precompute_graticule(
+                    lon_g, lat_g, valid, cfg.graticule_deg)
+            else:
+                grat_mask = grat_labels = None
+
+            # Apply to each file. Only raster PNGs go through reprojection —
+            # non-image outputs (the .glb mesh, the geopolitics history .txt)
+            # are already in their final, projection-independent form.
+            for path in list(written):
+                if not os.path.isfile(path) or not path.lower().endswith(".png"):
+                    continue
+                is_binary = path in binary_outputs
+                if needs_reprojection:
+                    img = np.array(Image.open(path))
+                    pre_use = (pre_nearest if (is_binary and pre_nearest is not None)
+                               else pre_bilinear)
+                    out = apply_reprojection(img, pre_use)
+                    out_img = Image.fromarray(out)
+                else:
+                    out_img = Image.open(path)
+                if grat_mask is not None:
+                    out_img = overlay_graticule(out_img, grat_mask, grat_labels)
+                out_img.save(path)
+
+            # Free big geometry arrays we no longer need.
+            del lon_g, lat_g, valid
+    else:
+        progress.skip()
+
+    # ── Lat/lon grid output ──────────────────────────────────────────
+    if cfg.output_latlon:
+        with progress.stage("Lat/lon grid"):
+            latlon_path = f"{output_prefix}_latlon.npz"
+            save_latlon_npz(latlon_path, cfg.projection, W, **proj_kwargs)
+            written.append(latlon_path)
+    else:
+        progress.skip()
+
+    # ── Polished map (built from the already-projected combined map) ─
+    if cfg.gen_polished:
+        with progress.stage("Polished map"):
+            combined_path = f"{output_prefix}_09_combined.png"
+            combined_proj = np.array(Image.open(combined_path))
+            out_path = f"{output_prefix}_14_polished_map.png"
+            make_polished_map(combined_proj, out_path, projection=cfg.projection)
+            written.append(out_path)
+    else:
+        progress.skip()
+
+    progress.finish()
+    return {
+        "seed": seed,
+        "geo_ledger": geo_ledger,
+        "geologic_age_myr": age_myr,
+        "fauna_centers": fauna_centers,
+        "runtime": progress.timings,
+        "written": written,
+        "W": W, "H": H,
+        "projection": cfg.projection,
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# POLISHED MAP RENDERER
+# ═══════════════════════════════════════════════════════════════════════
+
+def make_polished_map(combined_rgb, path, projection="equirectangular"):
+    from PIL import ImageDraw, ImageFont
+    import math
+
+    base = Image.fromarray(combined_rgb).convert("RGBA")
+    Wp, Hp = base.size
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    s = max(1.0, Wp / 1024.0)
+    font_size, title_size = int(13*s), int(15*s)
+    try:
+        font = _font(FONT_REGULAR, font_size)
+        font_bold = _font(FONT_BOLD, title_size)
+    except OSError:
+        font = ImageFont.load_default()
+        font_bold = font
+
+    pad, swatch, line_h = int(10*s), int(14*s), int(18*s)
+
+    legend_entries = [
+        ("Ice",                  (240, 240, 255)),
+        ("Tundra",               (170, 170, 150)),
+        ("Boreal forest",        ( 30,  80,  50)),
+        ("Cold desert",          (140, 130, 110)),
+        ("Temperate rainforest", ( 30, 110,  70)),
+        ("Temperate forest",     ( 70, 130,  60)),
+        ("Grassland",            (150, 180,  80)),
+        ("Temperate desert",     (200, 180, 120)),
+        ("Tropical rainforest",  ( 20, 130,  40)),
+        ("Savanna",              (180, 160,  70)),
+        ("Tropical grassland",   (200, 190, 100)),
+        ("Hot desert",           (230, 200, 130)),
+        ("Ocean",                (  3,  20, 160)),
+        ("Lake",                 ( 40, 110, 190)),
+        ("River",                ( 30,  90, 170)),
+    ]
+
+    label_w = max(draw.textlength(t, font=font) for t, _ in legend_entries)
+    panel_w = int(pad*3 + swatch + label_w)
+    panel_h = int(pad*2 + title_size + 6 + line_h*len(legend_entries))
+    px0, py0 = pad, Hp - panel_h - pad
+    draw.rounded_rectangle([px0, py0, px0+panel_w, py0+panel_h],
+                            radius=int(8*s), fill=(15, 15, 20, 190))
+
+    ty = py0 + pad
+    draw.text((px0+pad, ty), "Biomes", font=font_bold, fill=(255, 255, 255, 255))
+    ty += title_size + 8
+    for label, color in legend_entries:
+        draw.rectangle([px0+pad, ty, px0+pad+swatch, ty+swatch],
+                        fill=(*color, 255), outline=(255, 255, 255, 120))
+        draw.text((px0+pad*2+swatch, ty-int(2*s)), label, font=font, fill=(235, 235, 235, 255))
+        ty += line_h
+
+    km_per_px = MAP_CIRCUMFERENCE_KM / Wp
+    target_km = 0.12 * MAP_CIRCUMFERENCE_KM
+    magnitude = 10 ** math.floor(math.log10(target_km))
+    scale_km = next((m*magnitude for m in (1, 2, 5, 10) if m*magnitude >= target_km),
+                    10*magnitude)
+    bar_px = scale_km / km_per_px
+
+    bar_h = int(6*s)
+    label = f"{int(scale_km):,} km"
+
+    if projection == "equirectangular":
+        caveat = "equatorial scale — shrinks toward the poles"
+    elif projection == "mercator":
+        caveat = "equatorial scale — expands toward the poles"
+    elif projection == "orthographic":
+        caveat = "globe view — scale varies across the disc"
+    else:
+        caveat = f"{projection} projection — scale varies across the map"
+
+    label_h = int(font_size*1.3)
+    caveat_h = int(font_size*1.3)
+
+    sb_w = int(bar_px + pad*2)
+    sb_w = max(sb_w, int(draw.textlength(caveat, font=font)) + pad*2)
+    sb_h = int(pad*2 + bar_h + 4*s + label_h + caveat_h)
+    sx0 = Wp - sb_w - pad
+    sy0 = Hp - sb_h - pad
+    draw.rounded_rectangle([sx0, sy0, sx0+sb_w, sy0+sb_h], radius=int(8*s), fill=(15, 15, 20, 190))
+
+    bar_x0 = sx0 + (sb_w - bar_px) / 2
+    bar_y0 = sy0 + pad
+    draw.rectangle([bar_x0, bar_y0, bar_x0+bar_px, bar_y0+bar_h], fill=(255, 255, 255, 230))
+    for frac in (0.0, 0.5, 1.0):
+        tx = bar_x0 + bar_px*frac
+        draw.line([tx, bar_y0-int(3*s), tx, bar_y0+bar_h+int(3*s)],
+                  fill=(255, 255, 255, 230), width=max(1, int(s)))
+
+    lw = draw.textlength(label, font=font)
+    draw.text((sx0 + sb_w/2 - lw/2, bar_y0+bar_h+int(4*s)), label, font=font, fill=(235, 235, 235, 255))
+    cw = draw.textlength(caveat, font=font)
+    draw.text((sx0 + sb_w/2 - cw/2, bar_y0+bar_h+int(4*s)+label_h), caveat, font=font, fill=(180, 180, 185, 255))
+
+    Image.alpha_composite(base, overlay).convert("RGB").save(path)
+
+
+def add_resource_legend(img_rgb, entries, path, title="Mineral resources"):
+    from PIL import ImageDraw, ImageFont
+    base = Image.fromarray(img_rgb).convert("RGBA")
+    Wp, Hp = base.size
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    s = max(1.0, Wp / 1024.0) * 1.4
+    font_size, title_size = int(13 * s), int(15 * s)
+    try:
+        font = _font(FONT_REGULAR, font_size)
+        font_bold = _font(FONT_BOLD, title_size)
+    except OSError:
+        font = ImageFont.load_default()
+        font_bold = font
+
+    pad, swatch, line_h = int(14 * s), int(16 * s), int(22 * s)
+    label_w = max(draw.textlength(t, font=font) for t, _ in entries)
+    panel_w = int(pad * 3 + swatch + label_w)
+    panel_h = int(pad * 2 + title_size + 6 + line_h * len(entries))
+
+    px0, py0 = Wp - panel_w - pad, pad
+    draw.rounded_rectangle([px0, py0, px0 + panel_w, py0 + panel_h],
+                            radius=int(8 * s), fill=(15, 15, 20, 215))
+
+    ty = py0 + pad
+    draw.text((px0 + pad, ty), title,
+              font=font_bold, fill=(255, 255, 255, 255))
+    ty += title_size + 8
+    for label, color in entries:
+        draw.rectangle([px0 + pad, ty, px0 + pad + swatch, ty + swatch],
+                        fill=(*color, 255), outline=(255, 255, 255, 130))
+        draw.text((px0 + pad * 2 + swatch, ty - int(2 * s)),
+                  label, font=font, fill=(235, 235, 235, 255))
+        ty += line_h
+
+    Image.alpha_composite(base, overlay).convert("RGB").save(path)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# GLB (3D MESH) EXPORT
+# ═══════════════════════════════════════════════════════════════════════
+
+def export_glb(relief_norm, texture_rgb, out_path,
+                lon_segments=360, lat_segments=180, relief_scale=0.045):
+    """Build a real UV sphere, displace it by the planet's own elevation
+    field (land raised, ocean basins sunk), texture it with the rendered
+    biome map, and export a glTF-binary (.glb) file.
+
+    `relief_norm` is an (H, W) array in [-1, 1]: negative = below sea
+    level (ocean depth), positive = above sea level (land height), in
+    the SAME lon/lat layout as `texture_rgb` (equirectangular, row 0 =
+    north pole). Bilinear-sampled onto the mesh's own (independent)
+    vertex grid, so mesh density and source-map resolution are decoupled.
+    """
+    H_src, W_src = relief_norm.shape
+
+    n_lat, n_lon = lat_segments, lon_segments
+    lat = np.linspace(np.pi/2, -np.pi/2, n_lat + 1)
+    lon = np.linspace(-np.pi, np.pi, n_lon + 1)
+    lat_g, lon_g = np.meshgrid(lat, lon, indexing='ij')
+
+    # Sample the planet's own elevation field onto the mesh vertices
+    # (bilinear, wrapping in longitude) — real terrain, not a placeholder.
+    fx = (lon_g + np.pi) / (2 * np.pi) * W_src
+    fy = np.clip((np.pi/2 - lat_g) / np.pi * H_src - 0.5, 0, H_src - 1)   # cell-centred source rows
+    x0 = np.floor(fx).astype(np.int32) % W_src
+    x1 = (x0 + 1) % W_src
+    y0 = np.clip(np.floor(fy).astype(np.int32), 0, H_src - 1)
+    y1 = np.clip(y0 + 1, 0, H_src - 1)
+    tx = (fx - np.floor(fx)).astype(np.float32)
+    ty = (fy - np.floor(fy)).astype(np.float32)
+    r00, r10 = relief_norm[y0, x0], relief_norm[y0, x1]
+    r01, r11 = relief_norm[y1, x0], relief_norm[y1, x1]
+    relief = (r00*(1-tx)*(1-ty) + r10*tx*(1-ty) +
+              r01*(1-tx)*ty + r11*tx*ty).astype(np.float32)
+
+    relief[0, :] = relief[0, :].mean()      # every vertex of a pole row is the same point:
+    relief[-1, :] = relief[-1, :].mean()    # give them one height (no spiky poles)
+    radius = 1.0 + relief * relief_scale
+    cos_lat, sin_lat = np.cos(lat_g), np.sin(lat_g)
+    x = radius * cos_lat * np.cos(lon_g)
+    y = radius * cos_lat * np.sin(lon_g)
+    z = radius * sin_lat
+    verts = np.stack([x, y, z], axis=-1).reshape(-1, 3).astype(np.float32)
+
+    u = (lon_g / (2*np.pi) + 0.5).reshape(-1).astype(np.float32)
+    v = (0.5 - lat_g / np.pi).reshape(-1).astype(np.float32)
+    uv = np.column_stack([u, v])
+
+    ii = np.arange(n_lat)[:, None]
+    jj = np.arange(n_lon)[None, :]
+    a = (ii * (n_lon + 1) + jj).ravel()
+    b = a + 1
+    c = a + (n_lon + 1)
+    d = c + 1
+    faces = np.empty((n_lat * n_lon * 2, 3), dtype=np.int64)
+    faces[0::2] = np.stack([a, c, b], axis=-1)
+    faces[1::2] = np.stack([b, c, d], axis=-1)
+    keep = np.ones(len(faces), dtype=bool)          # drop zero-area pole triangles
+    keep[0:2 * n_lon:2] = False                     # north row: (a, c, b) has a == b in space
+    keep[2 * n_lon * (n_lat - 1) + 1::2] = False    # south row: (b, c, d) has c == d in space
+    faces = faces[keep]
+
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+    tex_img = Image.fromarray(texture_rgb).convert("RGB")
+    material = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=tex_img, metallicFactor=0.0, roughnessFactor=0.95)
+    mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
+    mesh.export(out_path)
+    return out_path
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# INTERACTIVE TUI
+# ═══════════════════════════════════════════════════════════════════════
+
+class PlanetTUI:
+    """Menu-driven interactive front-end for the planet generator."""
+
+    def __init__(self, cfg: Optional[PlanetConfig] = None):
+        self.cfg = cfg or PlanetConfig()
+        self.running = True
+
+    # -- small input helpers --------------------------------------------
+    def _prompt(self, label, default=None, cast=str, validator=None):
+        suffix = f" [{default}]" if default is not None else ""
+        while True:
+            raw = input(f"  {label}{suffix}: ").strip()
+            if raw == "" and default is not None:
+                return default
+            if raw == "":
+                print(c("  ✗ value required", Color.RED)); continue
+            try:
+                v = cast(raw)
+            except (ValueError, TypeError):
+                print(c(f"  ✗ expected {cast.__name__}", Color.RED)); continue
+            if validator and not validator(v):
+                print(c("  ✗ invalid value", Color.RED)); continue
+            return v
+
+    def _yesno(self, label, default=True):
+        d = "Y/n" if default else "y/N"
+        raw = input(f"  {label} [{d}]: ").strip().lower()
+        if raw == "":
+            return default
+        return raw in ("y", "yes")
+
+    def _pause(self):
+        try:
+            input(c("  Press Enter to continue...", Color.GREY))
+        except EOFError:
+            pass
+
+    # -- screens ---------------------------------------------------------
+    def banner(self):
+        print()
+        print(c("╔══════════════════════════════════════════════════════════════╗", Color.BR_CYAN))
+        print(c("║", Color.BR_CYAN) + c("            P R O C E D U R A L   P L A N E T               ", Color.BOLD, Color.WHITE) + c("║", Color.BR_CYAN))
+        print(c("║", Color.BR_CYAN) + c("                     Generator  ·  TUI                        ", Color.GREY) + c("║", Color.BR_CYAN))
+        print(c("╚══════════════════════════════════════════════════════════════╝", Color.BR_CYAN))
+        print()
+
+    def show_config(self):
+        print(c("  Current configuration", Color.BOLD))
+        for line in self.cfg.summary_lines():
+            print(line)
+        print()
+
+    def main_menu(self) -> str:
+        print(c("  Main menu", Color.BOLD))
+        print(f"   {c('[G]', Color.GREEN)} Generate planet with current settings")
+        print(f"   {c('[E]', Color.CYAN)} Edit configuration")
+        print(f"   {c('[P]', Color.CYAN)} Choose preset")
+        print(f"   {c('[L]', Color.CYAN)} Load configuration from JSON")
+        print(f"   {c('[S]', Color.CYAN)} Save configuration to JSON")
+        print(f"   {c('[H]', Color.CYAN)} Help")
+        print(f"   {c('[Q]', Color.RED)} Quit")
+        print()
+        try:
+            return input(c("  > ", Color.BOLD)).strip().lower()
+        except EOFError:
+            return "q"
+
+    def edit_menu(self):
+        while True:
+            clear_screen()
+            self.banner()
+            print(c("  Edit configuration", Color.BOLD, Color.CYAN))
+            print()
+            print(f"   1. Resolution (W x H)        : {self.cfg.W} x {self.cfg.H}")
+            seed_disp = "(random)" if self.cfg.seed is None else str(self.cfg.seed)
+            print(f"   2. Random seed               : {seed_disp}")
+            print(f"   3. Number of tectonic plates : {self.cfg.num_plates}")
+            print(f"   4. Axial tilt (degrees)      : {self.cfg.tilt_deg:g}")
+            print(f"   5. Season                    : {self.cfg.season}")
+            print(f"   6. Land fraction             : {self.cfg.land_fraction:.2f}")
+            print(f"   7. Output prefix             : {self.cfg.output_prefix}")
+            print(f"   8. Generate polished map     : {'yes' if self.cfg.gen_polished else 'no'}")
+            print(f"   9. Generate mineral resources: {'yes' if self.cfg.gen_resources else 'no'}")
+            print(f"  10. Map projection            : {self.cfg.projection}")
+            gr_disp = ("off" if self.cfg.graticule_deg <= 0
+                       else f"every {self.cfg.graticule_deg:g}\u00b0")
+            print(f"  11. Lat/lon graticule         : {gr_disp}")
+            print(f"  12. Write lat/lon .npz        : {'yes' if self.cfg.output_latlon else 'no'}")
+            print(f"  13. Land mask output          : {'yes' if self.cfg.output_land_mask else 'no'}")
+            print(f"  14. Ocean mask output         : {'yes' if self.cfg.output_ocean_mask else 'no'}")
+            glb_disp = (f"yes ({self.cfg.glb_lon_segments}x{self.cfg.glb_lat_segments} segments, "
+                        f"relief {self.cfg.glb_relief_scale:g})") if self.cfg.output_glb else "no"
+            print(f"  15. GLB (3D mesh) export      : {glb_disp}")
+            geo_disp = (f"yes ({self.cfg.geo_num_provinces} provinces, "
+                        f"{self.cfg.geo_num_polities} polities, {self.cfg.geo_sim_years} yrs)"
+                        if self.cfg.enable_geopolitics else "no")
+            print(f"  16. Geopolitical simulation   : {geo_disp}")
+            print(f"  17. Climate passes            : {self.cfg.climate_passes}")
+            if self.cfg.timelapse_frames > 0:
+                gt_disp = (f"time-lapse, {self.cfg.timelapse_frames} frames from "
+                           f"{self.cfg.geo_age_myr or 0:g} Myr, step {self.cfg.timelapse_step_myr:g} Myr")
+            elif self.cfg.geo_age_myr is not None:
+                gt_disp = f"age {self.cfg.geo_age_myr:g} Myr"
+            else:
+                gt_disp = "off (the seed's present)"
+            print(f"  18. Geologic time             : {gt_disp}")
+            print(f"  19. Tameable animals          : {'yes' if self.cfg.gen_fauna else 'no'}")
+            print(f"  20. Back to main menu")
+            print()
+            choice = input(c("  > ", Color.BOLD)).strip().lower()
+            try:
+                self._edit_choice(choice)
+            except (EOFError, KeyboardInterrupt):
+                return
+            if choice in ("20", "b", "back", ""):
+                return
+
+    def _edit_choice(self, choice):
+        c_ = self.cfg
+        if choice == "1":
+            print(c("  Preset resolutions:", Color.GREY))
+            for name, p in PRESETS.items():
+                marker = " " if (p["W"], p["H"]) != (c_.W, c_.H) else c("●", Color.GREEN)
+                print(f"    {marker} {name:<7} {p['W']:>5} x {p['H']:<5}  {c(p['description'], Color.GREY)}")
+            print()
+            w = self._prompt("Width  (pixels)", default=c_.W, cast=int,
+                             validator=lambda v: 128 <= v <= 8192)
+            h = self._prompt("Height (pixels)", default=c_.H, cast=int,
+                             validator=lambda v: 64 <= v <= 4096)
+            c_.W, c_.H = w, h
+        elif choice == "2":
+            raw = input(f"  Seed (blank = random) [{'' if c_.seed is None else c_.seed}]: ").strip()
+            c_.seed = None if raw == "" else int(raw)
+        elif choice == "3":
+            c_.num_plates = self._prompt("Number of plates", default=c_.num_plates,
+                                          cast=int, validator=lambda v: 2 <= v <= 40)
+        elif choice == "4":
+            c_.tilt_deg = self._prompt("Axial tilt (0–90°)", default=c_.tilt_deg,
+                                        cast=float, validator=lambda v: 0 <= v <= 90)
+        elif choice == "5":
+            print("    Options: equinox / summer_solstice / winter_solstice")
+            s = self._prompt("Season", default=c_.season)
+            if s in ("equinox", "summer_solstice", "winter_solstice"):
+                c_.season = s
+            else:
+                print(c("  ✗ unknown season, leaving unchanged", Color.RED))
+        elif choice == "6":
+            c_.land_fraction = self._prompt("Land fraction (0.05–0.95)",
+                                             default=c_.land_fraction, cast=float,
+                                             validator=lambda v: 0.05 <= v <= 0.95)
+        elif choice == "7":
+            c_.output_prefix = self._prompt("Output prefix", default=c_.output_prefix)
+        elif choice == "8":
+            c_.gen_polished = self._yesno("Generate polished map?", default=c_.gen_polished)
+        elif choice == "9":
+            c_.gen_resources = self._yesno("Generate mineral resources?", default=c_.gen_resources)
+        elif choice == "10":
+            print("    Available projections:")
+            for name, entry in PROJECTIONS.items():
+                print(f"      {c(name, Color.CYAN):<20} {c(entry['desc'], Color.GREY)}")
+            print()
+            s = self._prompt("Projection", default=c_.projection)
+            if s in PROJECTIONS:
+                c_.projection = s
+                if s == "orthographic":
+                    c_.ortho_center_lat = self._prompt(
+                        "Ortho center latitude", default=c_.ortho_center_lat,
+                        cast=float, validator=lambda v: -90 <= v <= 90)
+                    c_.ortho_center_lon = self._prompt(
+                        "Ortho center longitude", default=c_.ortho_center_lon,
+                        cast=float, validator=lambda v: -180 <= v <= 180)
+            else:
+                print(c("  ✗ unknown projection, leaving unchanged", Color.RED))
+        elif choice == "11":
+            c_.graticule_deg = self._prompt(
+                "Graticule spacing in degrees (0=off)",
+                default=c_.graticule_deg, cast=float,
+                validator=lambda v: 0 <= v <= 90)
+        elif choice == "12":
+            c_.output_latlon = self._yesno("Write lat/lon .npz?",
+                                           default=c_.output_latlon)
+        elif choice == "13":
+            c_.output_land_mask = self._yesno("Write land mask PNG?",
+                                              default=c_.output_land_mask)
+        elif choice == "14":
+            c_.output_ocean_mask = self._yesno("Write ocean mask PNG?",
+                                               default=c_.output_ocean_mask)
+        elif choice == "15":
+            c_.output_glb = self._yesno("Export a textured, elevation-displaced .glb mesh?",
+                                        default=c_.output_glb)
+            if c_.output_glb and not _HAVE_TRIMESH:
+                print(c("  ! The 'trimesh' package isn't installed — generation will stop "
+                        "immediately. Run: pip install trimesh", Color.YELLOW))
+            if c_.output_glb:
+                lon_seg = self._prompt("  Longitude segments", default=c_.glb_lon_segments,
+                                       cast=int, validator=lambda v: 8 <= v <= 2000)
+                lat_seg = self._prompt("  Latitude segments", default=c_.glb_lat_segments,
+                                       cast=int, validator=lambda v: 4 <= v <= 1000)
+                c_.glb_lon_segments, c_.glb_lat_segments = lon_seg, lat_seg
+                c_.glb_relief_scale = self._prompt(
+                    "  Peak relief (fraction of sphere radius)",
+                    default=c_.glb_relief_scale, cast=float,
+                    validator=lambda v: 0.0 < v <= 0.5)
+        elif choice == "16":
+            c_.enable_geopolitics = self._yesno(
+                "Run the agent-based geopolitical simulation (polities, wars, trade, culture)?",
+                default=c_.enable_geopolitics)
+            if c_.enable_geopolitics:
+                c_.geo_num_provinces = self._prompt(
+                    "  Number of provinces", default=c_.geo_num_provinces,
+                    cast=int, validator=lambda v: 4 <= v <= 4000)
+                c_.geo_num_polities = self._prompt(
+                    "  Number of starting polities", default=c_.geo_num_polities,
+                    cast=int, validator=lambda v: 1 <= v <= 200)
+                c_.geo_sim_years = self._prompt(
+                    "  Simulated years of history", default=c_.geo_sim_years,
+                    cast=int, validator=lambda v: 15 <= v <= 20000)
+                c_.geo_years_per_turn = self._prompt(
+                    "  Years per simulation turn", default=c_.geo_years_per_turn,
+                    cast=int, validator=lambda v: 1 <= v <= 500)
+
+        elif choice == "17":
+            c_.climate_passes = self._prompt(
+                "Climate passes (coupled temperature/wind/current iterations; 5 = default)",
+                default=c_.climate_passes, cast=int, validator=lambda v: 1 <= v <= 100)
+        elif choice == "18":
+            print("    Geologic time shows this seed at another age, in million years")
+            print("    (negative = the past, positive = the future; blank = off).")
+            raw = input(f"  Age in Myr [{'' if c_.geo_age_myr is None else c_.geo_age_myr}]: ").strip()
+            if raw != "":
+                try:
+                    c_.geo_age_myr = float(raw)
+                except ValueError:
+                    print(c("  ✗ expected a number", Color.RED))
+            else:
+                c_.geo_age_myr = None
+            if self._yesno("Render a time-lapse (several frames + animated GIF)?",
+                           default=c_.timelapse_frames > 0):
+                c_.timelapse_frames = self._prompt("  Number of frames", default=c_.timelapse_frames or 8,
+                                                    cast=int, validator=lambda v: 2 <= v <= 200)
+                c_.timelapse_step_myr = self._prompt("  Myr between frames", default=c_.timelapse_step_myr,
+                                                      cast=float, validator=lambda v: v != 0)
+                if c_.geo_age_myr is None:
+                    c_.geo_age_myr = 0.0
+            else:
+                c_.timelapse_frames = 0
+        elif choice == "19":
+            c_.gen_fauna = self._yesno("Seed tameable animals (horses, cattle, camels, ...) as a resource?",
+                                       default=c_.gen_fauna)
+
+    def preset_menu(self):
+        clear_screen()
+        self.banner()
+        print(c("  Choose a preset", Color.BOLD, Color.CYAN))
+        print()
+        names = list(PRESETS.keys())
+        for i, name in enumerate(names, 1):
+            p = PRESETS[name]
+            print(f"   {i:2d}. {c(name, Color.BOLD, Color.CYAN):<20} "
+                  f"{p['W']:>5} x {p['H']:<5}  {c(p['description'], Color.GREY)}")
+        print(f"    b. Back")
+        print()
+        choice = input(c("  > ", Color.BOLD)).strip().lower()
+        if choice in ("b", "back", ""):
+            return
+        try:
+            idx = int(choice) - 1
+            if 0 <= idx < len(names):
+                p = PRESETS[names[idx]]
+                self.cfg.W = p["W"]
+                self.cfg.H = p["H"]
+                self.cfg.num_plates = p["num_plates"]
+                print(c(f"\n  ✓ Applied preset '{names[idx]}'", Color.GREEN))
+                time.sleep(0.6)
+        except ValueError:
+            pass
+
+    def load_json(self):
+        print()
+        path = input("  Path to JSON config: ").strip()
+        if not path or not os.path.isfile(path):
+            print(c("  ✗ file not found", Color.RED)); self._pause(); return
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            self.cfg = PlanetConfig.from_dict(data)
+            print(c(f"  ✓ Loaded configuration from {path}", Color.GREEN))
+        except (OSError, json.JSONDecodeError) as e:
+            print(c(f"  ✗ {e}", Color.RED))
+        self._pause()
+
+    def save_json(self):
+        print()
+        default_name = f"{self.cfg.output_prefix}_config.json"
+        path = input(f"  Save to [{default_name}]: ").strip() or default_name
+        try:
+            with open(path, "w") as f:
+                f.write(self.cfg.to_json())
+            print(c(f"  ✓ Wrote {path}", Color.GREEN))
+        except OSError as e:
+            print(c(f"  ✗ {e}", Color.RED))
+        self._pause()
+
+    def help_screen(self):
+        clear_screen()
+        self.banner()
+        print(c("  Help", Color.BOLD, Color.CYAN))
+        print()
+        print("  This tool procedurally generates a planet from a tectonic")
+        print("  simulation and renders a suite of output maps:")
+        print()
+        print(c("    _00_land_mask     binary land mask (white=land)", Color.GREY))
+        print(c("    _00_ocean_mask    binary ocean mask (white=ocean)", Color.GREY))
+        print(c("    _01_altitude      grayscale elevation", Color.GREY))
+        print(c("    _02_plates        tectonic plate id map", Color.GREY))
+        print(c("    _03_plate_motion  plate motion directions", Color.GREY))
+        print(c("    _04_light         daily-average insolation", Color.GREY))
+        print(c("    _05_winds         surface wind field", Color.GREY))
+        print(c("    _06_temperature   surface temperature", Color.GREY))
+        print(c("    _07_precipitation rainfall + orographic shadow", Color.GREY))
+        print(c("    _08_biomes        Whittaker biome classification", Color.GREY))
+        print(c("    _09_combined      biome map with terrain shading", Color.GREY))
+        print(c("    _10_erosion       hydraulic erosion delta", Color.GREY))
+        print(c("    _11_hydrology     rivers + lakes overlay", Color.GREY))
+        print(c("    _12_currents      ocean surface currents", Color.GREY))
+        print(c("    _13_volcanism     hotspot + arc volcanism", Color.GREY))
+        print(c("    _14_polished_map  combined render + legend + scale bar", Color.GREY))
+        print(c("    _15..21           mineral deposit scores", Color.GREY))
+        print(c("    _22_resources     all deposits over faded terrain", Color.GREY))
+        print(c("    _26_fauna         tameable-animal founding sites + ranges (+ _fauna.json)", Color.GREY))
+        print(c("    _latlon.npz       lon/lat grid (when --output-latlon)", Color.GREY))
+        print()
+        print(c("  Projections", Color.BOLD))
+        print("   Use menu 10 (or --projection NAME) to render all maps in a")
+        print("   different projection. Available:")
+        for name, entry in PROJECTIONS.items():
+            print(f"     {c(name, Color.CYAN):<20} {c(entry['desc'], Color.GREY)}")
+        print()
+        print(c("  Masks & lat/lon", Color.BOLD))
+        print("   •  --land-mask   writes {prefix}_00_land_mask.png (white=land).")
+        print("   •  --ocean-mask  writes {prefix}_00_ocean_mask.png (white=ocean).")
+        print("      Masks are reprojected with nearest-neighbour so they stay")
+        print("      perfectly binary in every projection.")
+        print("   •  --graticule DEG adds lat/lon lines and edge labels.")
+        print("   •  --output-latlon writes {prefix}_latlon.npz containing")
+        print("      lon, lat, and valid arrays (radians) for the projected map.")
+        print()
+        print(c("  Tips", Color.BOLD))
+        print("   •  The seed determines every random choice. Re-run with the")
+        print("      same seed to reproduce a planet exactly.")
+        print("   •  Presets from 'tiny' to 'epic' control resolution and")
+        print("      plate count; higher presets take more memory and time.")
+        print("   •  Land fraction is measured against the *final*, post-")
+        print("      erosion altitude distribution, not the raw one.")
+        self._pause()
+
+    def run(self):
+        while self.running:
+            clear_screen()
+            self.banner()
+            self.show_config()
+            choice = self.main_menu()
+
+            if choice in ("g", "generate", "1", ""):
+                self._do_generate()
+            elif choice in ("e", "edit", "2"):
+                self.edit_menu()
+            elif choice in ("p", "preset", "3"):
+                self.preset_menu()
+            elif choice in ("l", "load", "4"):
+                self.load_json()
+            elif choice in ("s", "save", "5"):
+                self.save_json()
+            elif choice in ("h", "help", "?", "6"):
+                self.help_screen()
+            elif choice in ("q", "quit", "exit", "7"):
+                self.running = False
+                print(c("\n  Goodbye.\n", Color.GREY))
+
+    def _do_generate(self):
+        clear_screen()
+        self.banner()
+        print(c("  About to generate with:", Color.BOLD))
+        for line in self.cfg.summary_lines():
+            print(line)
+        print()
+        if not self._yesno("Proceed?", default=True):
+            return
+        progress = Progress(enabled=self.cfg.show_progress)
+        t0 = time.time()
+        try:
+            result = run_generation(self.cfg, progress)
+        except KeyboardInterrupt:
+            print(c("\n  ✗ Aborted by user.", Color.RED))
+            self._pause()
+            return
+        except Exception as e:
+            print(c(f"\n  ✗ Generation failed: {type(e).__name__}: {e}", Color.RED))
+            import traceback
+            traceback.print_exc()
+            self._pause()
+            return
+        elapsed = time.time() - t0
+
+        print()
+        print(c("  ─── Summary ─────────────────────────────────────", Color.GREY))
+        print(f"   Seed used       {c(str(result['seed']), Color.BOLD)}")
+        print(f"   Resolution      {result['W']} x {result['H']}")
+        print(f"   Projection      {result.get('projection', self.cfg.projection)}")
+        print(f"   Runtime         {c(f'{elapsed:.2f}s', Color.BOLD, Color.GREEN)}")
+        print(f"   Files written   {len(result['written'])}")
+        print(f"   Prefix          {self.cfg.output_prefix}")
+        print()
+
+        # Per-stage breakdown table
+        if result["runtime"]:
+            print(c("   Per-stage timings:", Color.GREY))
+            slowest = max(t for _, t in result["runtime"])
+            for name, t in result["runtime"]:
+                bar_len = int(20 * t / (slowest + 1e-9))
+                bar = c("█" * bar_len, Color.CYAN) + c("░" * (20 - bar_len), Color.GREY)
+                print(f"     {name:<24} {bar}  {t:>6.2f}s")
+            print()
+
+        # Try to auto-open the polished map for immediate gratification
+        polished = os.path.join(os.getcwd(),
+                                f"{self.cfg.output_prefix}_14_polished_map.png")
+        if self.cfg.gen_polished and os.path.isfile(polished):
+            print(c(f"   → {polished}", Color.BR_CYAN))
+        self._pause()
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="planet",
+        description="Procedural planet generator (TUI + CLI).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  planet.py                       launch the interactive TUI\n"
+            "  planet.py --preset medium       generate with a preset\n"
+            "  planet.py --quick               fastest preset\n"
+            "  planet.py -W 2000 -H 1000 --seed 42\n"
+            "  planet.py --projection mercator --graticule 30\n"
+            "  planet.py --projection mollweide --output-latlon\n"
+            "  planet.py --land-mask --ocean-mask\n"
+            "  planet.py --list-projections\n"
+            "  planet.py --config my.json --yes\n"
+            "  planet.py --list-presets\n"
+            "  planet.py --write-default-config > my.json\n"
+        ),
+    )
+    p.add_argument("--preset", choices=list(PRESETS.keys()),
+                   help="Start from a named resolution preset.")
+    p.add_argument("--quick", action="store_true",
+                   help="Shorthand for --preset quick.")
+    p.add_argument("--tiny", action="store_true",
+                   help="Shorthand for --preset tiny.")
+    p.add_argument("-W", "--width", type=int, help="Map width in pixels.")
+    p.add_argument("-H", "--height", type=int, help="Map height in pixels.")
+    p.add_argument("--seed", type=int, default=None,
+                   help="RNG seed (default: random).")
+    p.add_argument("--plates", type=int, default=None,
+                   help="Number of tectonic plates.")
+    p.add_argument("--tilt", type=float, default=None,
+                   help="Axial tilt in degrees (0–90).")
+    p.add_argument("--season", choices=["equinox", "summer_solstice", "winter_solstice"],
+                   default=None, help="Season for insolation calculation.")
+    p.add_argument("--land-fraction", type=float, default=None,
+                   help="Fraction of surface that is land (0.05–0.95).")
+    p.add_argument("--prefix", default=None,
+                   help="Output filename prefix.")
+    p.add_argument("--config", default=None,
+                   help="Load configuration from a JSON file.")
+    p.add_argument("--no-polished", action="store_true",
+                   help="Skip the polished legend/scale-bar map.")
+    p.add_argument("--no-resources", action="store_true",
+                   help="Skip the mineral-resource section entirely.")
+    p.add_argument("--no-color", action="store_true",
+                   help="Disable ANSI colored output.")
+    p.add_argument("--quiet", action="store_true",
+                   help="Suppress per-stage progress output.")
+    p.add_argument("-y", "--yes", action="store_true",
+                   help="Skip confirmation prompts (non-interactive mode).")
+    p.add_argument("--projection", choices=list(PROJECTIONS.keys()),
+                   help="Output map projection (default: equirectangular).")
+    p.add_argument("--graticule", type=float, default=None, metavar="DEG",
+                   help="Overlay a lat/lon graticule every DEG degrees (0=off).")
+    p.add_argument("--output-latlon", action="store_true",
+                   help="Write {prefix}_latlon.npz with lon/lat/valid grids.")
+    p.add_argument("--ortho-center", default=None, metavar="LAT,LON",
+                   help="Center of the orthographic projection (default: 20,0).")
+    p.add_argument("--land-mask", action="store_true",
+                   help="Write {prefix}_00_land_mask.png (white=land, black=ocean).")
+    p.add_argument("--ocean-mask", action="store_true",
+                   help="Write {prefix}_00_ocean_mask.png (white=ocean, black=land).")
+    p.add_argument("--glb", action="store_true",
+                   help="Write {prefix}.glb — a textured, elevation-displaced 3D sphere mesh.")
+    p.add_argument("--glb-segments", default=None, metavar="LONxLAT",
+                   help="Mesh density for --glb, e.g. 360x180 (default).")
+    p.add_argument("--glb-relief", type=float, default=None, metavar="FRAC",
+                   help="Peak terrain relief as a fraction of the sphere radius (default 0.045).")
+    p.add_argument("--geopolitics", action="store_true",
+                   help="Run the agent-based geopolitical simulation (polities, wars, trade, "
+                        "culture) on top of the generated world.")
+    p.add_argument("--provinces", type=int, default=None, metavar="N",
+                   help="Number of provinces for --geopolitics (default 220).")
+    p.add_argument("--polities", type=int, default=None, metavar="N",
+                   help="Number of starting polities for --geopolitics (default 16).")
+    p.add_argument("--history-years", type=int, default=None, metavar="N",
+                   help="Simulated years of history for --geopolitics (default 900).")
+    p.add_argument("--climate-passes", type=int, default=None, metavar="N",
+                   help="Coupled climate iterations (temperature <-> wind <-> currents); "
+                        "default 5. More passes converge further but run slower.")
+    p.add_argument("--age", type=float, default=None, metavar="MYR",
+                   help="Geologic time: show this seed at an age in million years relative to its "
+                        "present (negative = the past, positive = the future). Plates drift, "
+                        "continents ride with them and mountain belts form and erode.")
+    p.add_argument("--timelapse", type=int, default=None, metavar="N",
+                   help="Render N frames stepping through geologic time (starting at --age, default 0) "
+                        "plus an animated GIF.")
+    p.add_argument("--age-step", type=float, default=None, metavar="MYR",
+                   help="Myr between --timelapse frames (default 50; negative runs backwards).")
+    p.add_argument("--no-fauna", action="store_true",
+                   help="Skip the tameable-animal resource layer.")
+    p.add_argument("--list-projections", action="store_true",
+                   help="List available projections and exit.")
+    p.add_argument("--list-presets", action="store_true",
+                   help="Print available presets and exit.")
+    p.add_argument("--write-default-config", action="store_true",
+                   help="Print a default JSON config to stdout and exit.")
+    return p
+
+
+def cfg_from_args(args) -> PlanetConfig:
+    cfg = PlanetConfig()
+
+    # Precedence: defaults < --config < preset < explicit flags.
+    if args.config:
+        with open(args.config) as f:
+            cfg = PlanetConfig.from_dict(json.load(f))
+
+    preset_name = args.preset
+    if args.quick: preset_name = "quick"
+    if args.tiny:  preset_name = "tiny"
+    if preset_name:
+        pr = PRESETS[preset_name]
+        cfg.W, cfg.H = pr["W"], pr["H"]
+        cfg.num_plates = pr["num_plates"]
+
+    if args.width  is not None: cfg.W = args.width
+    if args.height is not None: cfg.H = args.height
+    if args.seed   is not None: cfg.seed = args.seed
+    if args.plates is not None: cfg.num_plates = args.plates
+    if args.tilt   is not None: cfg.tilt_deg = args.tilt
+    if args.season is not None: cfg.season = args.season
+    if args.land_fraction is not None: cfg.land_fraction = args.land_fraction
+    if args.prefix is not None: cfg.output_prefix = args.prefix
+    if args.no_polished:  cfg.gen_polished = False
+    if args.no_resources: cfg.gen_resources = False
+    if args.quiet: cfg.show_progress = False
+
+    if args.projection is not None: cfg.projection = args.projection
+    if args.graticule  is not None: cfg.graticule_deg = args.graticule
+    if args.output_latlon: cfg.output_latlon = True
+    if args.land_mask:     cfg.output_land_mask = True
+    if args.ocean_mask:    cfg.output_ocean_mask = True
+    if args.glb:           cfg.output_glb = True
+    if args.glb_relief is not None: cfg.glb_relief_scale = args.glb_relief
+    if args.glb_segments:
+        try:
+            lon_s, lat_s = args.glb_segments.lower().split("x")
+            cfg.glb_lon_segments = int(lon_s)
+            cfg.glb_lat_segments = int(lat_s)
+        except ValueError:
+            raise ValueError("--glb-segments must be LONxLAT, e.g. 360x180")
+    if args.geopolitics:       cfg.enable_geopolitics = True
+    if args.provinces is not None:    cfg.geo_num_provinces = args.provinces
+    if args.polities is not None:     cfg.geo_num_polities = args.polities
+    if args.history_years is not None: cfg.geo_sim_years = args.history_years
+    if args.climate_passes is not None: cfg.climate_passes = args.climate_passes
+    if args.age is not None:            cfg.geo_age_myr = args.age
+    if args.timelapse is not None:
+        cfg.timelapse_frames = args.timelapse
+        if cfg.geo_age_myr is None:
+            cfg.geo_age_myr = 0.0
+    if args.age_step is not None:       cfg.timelapse_step_myr = args.age_step
+    if args.no_fauna:                   cfg.gen_fauna = False
+    if args.ortho_center:
+        try:
+            lat_s, lon_s = args.ortho_center.split(",")
+            cfg.ortho_center_lat = float(lat_s)
+            cfg.ortho_center_lon = float(lon_s)
+        except ValueError:
+            raise ValueError("--ortho-center must be LAT,LON")
+
+    return cfg
+
+
+def run_timelapse(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
+    """Render `cfg.timelapse_frames` frames of the same seed at stepped geologic
+    ages, then stitch the biome maps into an animated GIF labelled with each
+    frame's age. Per-frame work is trimmed to terrain + climate + biomes (no
+    resources, animals, geopolitics, GLB or polished map); each frame keeps its
+    altitude and biome PNG."""
+    import dataclasses
+    from PIL import ImageDraw
+    import geotime
+
+    seed = cfg.resolved_seed()
+    start = cfg.geo_age_myr or 0.0
+    step = cfg.timelapse_step_myr
+    n = cfg.timelapse_frames
+    out_dir = f"{cfg.output_prefix}_timelapse"
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.join(out_dir, os.path.basename(cfg.output_prefix))
+    if progress.enabled:
+        print()
+        print(c(f"  Time-lapse: seed {seed}, {n} frames, {start:g} -> {start + step * (n - 1):g} Myr", Color.BOLD, Color.BR_CYAN))
+    written, frames, ages = [], [], []
+    for i in range(n):
+        age = start + i * step
+        fcfg = dataclasses.replace(
+            cfg, seed=seed, geo_age_myr=age, timelapse_frames=0,
+            output_prefix=f"{base}_f{i:03d}", gen_polished=False, gen_resources=False,
+            gen_fauna=False, enable_geopolitics=False, output_glb=False, output_latlon=False,
+            output_land_mask=False, output_ocean_mask=False, show_progress=False)
+        if progress.enabled:
+            print(c(f"  frame {i + 1}/{n}: {geotime.describe_age(age)}", Color.GREY))
+        res = generate_planet(fcfg, Progress(enabled=False))
+        keep = {f"{fcfg.output_prefix}_01_altitude.png", f"{fcfg.output_prefix}_08_biomes.png"}
+        for pth in res["written"]:
+            if pth in keep:
+                written.append(pth)
+            elif os.path.isfile(pth):
+                os.remove(pth)
+        biome = Image.open(f"{fcfg.output_prefix}_08_biomes.png").convert("RGB")
+        d = ImageDraw.Draw(biome)
+        label = f"{geotime.describe_age(age)}"
+        font = _font(FONT_BOLD, max(14, biome.width // 45))
+        tw = d.textlength(label, font=font)
+        d.rectangle([8, 8, 20 + tw, 14 + font.size if hasattr(font, "size") else 40], fill=(0, 0, 0))
+        d.text((14, 10), label, fill=(255, 255, 255), font=font)
+        frames.append(biome)
+        ages.append(age)
+    gif_path = f"{cfg.output_prefix}_timelapse.gif"
+    frames[0].save(gif_path, save_all=True, append_images=frames[1:], duration=450, loop=0, optimize=False)
+    written.append(gif_path)
+    if progress.enabled:
+        print(c(f"  wrote {gif_path}", Color.GREEN))
+    return {"seed": seed, "runtime": [], "written": written, "W": cfg.W, "H": cfg.H,
+            "projection": cfg.projection, "geo_ledger": None, "ages": ages}
+
+
+def run_generation(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
+    """Single planet, or a geologic-time time-lapse when cfg.timelapse_frames > 0."""
+    if cfg.timelapse_frames > 0:
+        return run_timelapse(cfg, progress)
+    return generate_planet(cfg, progress)
+
+
+def run_cli(cfg: PlanetConfig, assume_yes: bool) -> int:
+    # Sanity-check inputs
+    if not (0.05 <= cfg.land_fraction <= 0.95):
+        print(c("error: --land-fraction must be between 0.05 and 0.95", Color.RED))
+        return 2
+    if not (2 <= cfg.num_plates <= 40):
+        print(c("error: --plates must be between 2 and 40", Color.RED))
+        return 2
+    if not (0.0 <= cfg.tilt_deg <= 90.0):
+        print(c("error: --tilt must be between 0 and 90", Color.RED))
+        return 2
+    if cfg.projection not in PROJECTIONS:
+        print(c(f"error: unknown projection '{cfg.projection}'", Color.RED))
+        return 2
+    if cfg.graticule_deg < 0 or cfg.graticule_deg > 90:
+        print(c("error: --graticule must be between 0 and 90", Color.RED))
+        return 2
+    if not (1 <= cfg.climate_passes <= 100):
+        print(c("error: --climate-passes must be between 1 and 100", Color.RED))
+        return 2
+    if cfg.timelapse_frames < 0 or cfg.timelapse_frames == 1 or cfg.timelapse_frames > 500:
+        print(c("error: --timelapse needs between 2 and 500 frames", Color.RED))
+        return 2
+
+    if not assume_yes:
+        print()
+        print(c("About to generate:", Color.BOLD))
+        for line in cfg.summary_lines():
+            print(line)
+        print()
+        try:
+            resp = input(c("Proceed? [Y/n]: ", Color.BOLD)).strip().lower()
+        except EOFError:
+            resp = "y"
+        if resp not in ("", "y", "yes"):
+            print("Aborted.")
+            return 1
+
+    progress = Progress(enabled=cfg.show_progress)
+    t0 = time.time()
+    try:
+        result = run_generation(cfg, progress)
+    except KeyboardInterrupt:
+        print(c("\nAborted by user.", Color.RED))
+        return 130
+    except Exception as e:
+        print(c(f"\nGeneration failed: {type(e).__name__}: {e}", Color.RED))
+        import traceback
+        traceback.print_exc()
+        return 1
+    elapsed = time.time() - t0
+
+    print()
+    print(c("Done", Color.BOLD, Color.GREEN))
+    print(f"  Seed:        {result['seed']}")
+    print(f"  Resolution:  {result['W']} x {result['H']}")
+    print(f"  Projection:  {result.get('projection', cfg.projection)}")
+    print(f"  Files:       {len(result['written'])} written")
+    print(f"  Prefix:      {cfg.output_prefix}")
+    print(f"  Runtime:     {elapsed:.2f} s")
+    return 0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# ENTRYPOINT
+# ═══════════════════════════════════════════════════════════════════════
+
+def main(argv=None) -> int:
+    parser = build_argparser()
+    args = parser.parse_args(argv)
+
+    if args.no_color or not sys.stdout.isatty():
+        Color.disable()
+
+    if args.list_presets:
+        print(c("Available presets:", Color.BOLD))
+        for name, p in PRESETS.items():
+            print(f"  {c(name, Color.CYAN):<8} {p['W']:>5} x {p['H']:<5}  "
+                  f"{p['num_plates']:>2} plates   {c(p['description'], Color.GREY)}")
+        return 0
+
+    if args.list_projections:
+        print(c("Available projections:", Color.BOLD))
+        for name, entry in PROJECTIONS.items():
+            print(f"  {c(name, Color.CYAN):<20} aspect={entry['aspect']:.3f}  "
+                  f"{c(entry['desc'], Color.GREY)}")
+        return 0
+
+    if args.write_default_config:
+        print(PlanetConfig().to_json())
+        return 0
+
+    # No args at all + a TTY → interactive TUI.
+    if len(sys.argv) == 1 and is_interactive():
+        try:
+            PlanetTUI().run()
+        except KeyboardInterrupt:
+            print(c("\nInterrupted.", Color.GREY))
+        return 0
+
+    # Otherwise: CLI path.
+    try:
+        cfg = cfg_from_args(args)
+    except (OSError, json.JSONDecodeError) as e:
+        print(c(f"error loading config: {e}", Color.RED))
+        return 2
+    except ValueError as e:
+        print(c(f"error: {e}", Color.RED))
+        return 2
+    return run_cli(cfg, assume_yes=args.yes)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
