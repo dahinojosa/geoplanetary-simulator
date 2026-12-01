@@ -37,6 +37,8 @@ import os
 import sys
 import time
 import random
+import shutil
+import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict, fields
 from typing import Optional, List, Dict, Any
@@ -97,6 +99,53 @@ def clear_screen():
 
 def is_interactive():
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _terminal_launch_command(cmd):
+    """Return an argv that runs `cmd` inside the first available terminal."""
+    candidates = [
+        ("ptyxis", ["--"]),
+        ("gnome-terminal", ["--"]),
+        ("kgx", ["--"]),
+        ("konsole", ["-e"]),
+        ("xfce4-terminal", ["-x"]),
+        ("tilix", ["-e"]),
+        ("kitty", []),
+        ("alacritty", ["-e"]),
+        ("foot", []),
+        ("wezterm", ["start", "--"]),
+        ("xterm", ["-e"]),
+        ("x-terminal-emulator", ["-e"]),
+    ]
+    for name, sep in candidates:
+        path = shutil.which(name)
+        if path:
+            return [path, *sep, *cmd]
+    return None
+
+
+def relaunch_in_terminal():
+    """Open this program in a terminal emulator when it was started without one
+    (e.g. double-clicked from a file manager). Returns True if launched."""
+    if os.environ.get("GEO_TUI_LAUNCHED") or is_interactive():
+        return False
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable]
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__)]
+    launcher = _terminal_launch_command(cmd)
+    if not launcher:
+        return False
+    env = dict(os.environ, GEO_TUI_LAUNCHED="1")
+    try:
+        subprocess.Popen(launcher, env=env, cwd=os.getcwd(),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except OSError:
+        return False
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -3031,6 +3080,10 @@ def main(argv=None) -> int:
             PlanetTUI().run()
         except KeyboardInterrupt:
             print(c("\nInterrupted.", Color.GREY))
+        return 0
+
+    # No args and no terminal (e.g. double-clicked) → open the TUI in one.
+    if len(sys.argv) == 1 and relaunch_in_terminal():
         return 0
 
     # Otherwise: CLI path.
