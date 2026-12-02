@@ -8,8 +8,8 @@ Includes both an **interactive Terminal User Interface (TUI)** and a **scriptabl
 
 ## Features
 
-* **Tectonics & Terrain:** Spherical Voronoi plates with Euler-pole rotation, convergent mountain belts, divergent rifts, hotspot island chains, arc volcanism, 3D simplex fBm noise, and thermal + hydraulic erosion.
-* **Geologic Deep Time (`geotime.py`):** View any seed at past or future ages (in millions of years). Continents ride with their drifting plates while orogenic belts form, advect, and erode over time. Supports multi-frame animated `.gif` time-lapses.
+* **Tectonics & Terrain:** Domain-warped lithospheric plates with Euler-pole rotation, convergent mountain belts, divergent rifts, subduction-polarity arc volcanism on overriding plates, hotspot island chains, Airy isostatic crustal compensation, Parsons–Sclater seafloor thermal cooling, full-resolution 3D simplex fBm noise, and thermal + hydraulic erosion.
+* **Geologic Deep Time (`geotime.py`):** View any seed at past or future ages (in millions of years). Continents drift on smooth Lagrangian material coordinates—thickening isostatically during collisions, rifting apart into new ocean basins, and aging oceanic lithosphere as mountain belts form, advect, and erode over time. Supports multi-frame animated `.gif` time-lapses.
 * **Coupled Climate Solver:** Iterative Budyko–Sellers energy-balance temperature model coupled with geostrophic/ageostrophic winds, Ekman transport, and a sparse-LU Stommel ocean gyre solver (producing western-intensified boundary currents).
 * **Hydrology & Biomes:** Spherical steepest-descent flow routing across poles, endorheic lake filling, orographic rain shadows, and Whittaker biome classification.
 * **Resources & Tameable Fauna (`fauna.py`):** Generates deposit maps for 7 minerals (Gold, Silver, Platinum, Iron, Coal, Oil/Gas, Bauxite) and seeds 12 domesticable animal species (Horses, Cattle, Camels, Elephants, etc.) in biome-appropriate founding centers using an independent RNG stream.
@@ -23,7 +23,7 @@ Includes both an **interactive Terminal User Interface (TUI)** and a **scriptabl
 ```text
 ├── world-gen-2.py      # Main entrypoint (TUI, CLI, terrain, climate, rendering, GLB export)
 ├── wg_common.py        # Shared spherical grid helpers, cross-pole padding, and image utilities
-├── geotime.py          # Plate drift, crust back-rotation, and orogeny memory over Myr
+├── geotime.py          # Domain-warped plates, Airy isostasy, seafloor cooling, and deep-time evolution
 ├── fauna.py            # Biome classification and domesticable animal placement/rendering
 ├── geopolitics.py      # Province partitioning and agent-based historical simulation
 ├── test_world_gen.py   # Regression test suite (determinism, conservation, physics invariants)
@@ -155,6 +155,7 @@ In `world-gen-2.py`, look under the **`TUNING CONSTANTS`** section:
 * **Tectonics & Erosion:** Adjust `MOUNTAIN_WEIGHT`, `RIFT_WEIGHT`, `NUM_HOTSPOTS`, `THERMAL_EROSION_ITERATIONS`, or `HYDRAULIC_EROSION_STRENGTH` to create sharper alpine ranges or flatter eroded continents.
 * **Climate & Atmosphere:** Modify `SOLAR_CONSTANT`, `OCEAN_ALBEDO`, `ICE_ALBEDO`, `LAPSE_RATE_C_PER_KM`, or `CLIMATE_DIFFUSIVITY` to simulate snowball worlds, hothouse planets, or tidally thick atmospheres.
 * **Biomes:** Edit the temperature (`T`) and precipitation (`P`) thresholds and RGB tuples in the `# ── Biomes ──` stage of `generate_planet()` (and mirror any threshold changes in `fauna.py:classify_biomes()`).
+* **Lithosphere & Deep Time (`geotime.py`):** Adjust crustal and mantle densities (`RHO_MANTLE`, `RHO_CONT`, `RHO_OCEAN`), seafloor thermal cooling (`OCEAN_THERMAL_PLATE_AGE_MYR`, `RIDGE_CREST_UPLIFT`), or suture warping (`PLATE_WARP_FREQ`, `PLATE_WARP_AMP`).
 
 ### 2. Adding or Editing Tameable Animals (`fauna.py`)
 * Add a dictionary entry to the `SPECIES` list in `fauna.py` specifying `name`, `temp` range, RGB `color`, allowed `biomes` set, normalized `alt` band, `river`/`coast` proximity weights, number of founding `centers`, `radius`, and minimum separation `sep`.
