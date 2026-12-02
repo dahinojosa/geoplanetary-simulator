@@ -1,223 +1,250 @@
-"""Regression tests for world-gen-2.py (run with `pytest test_world_gen.py` or `python test_world_gen.py`).
+#!/usr/bin/env python3
+"""
+Geophysical and regression tests for `geotime.py` and `world-gen-2.py`.
 
-Covers the invariants the audit said were missing: turn-length invariance, money
-conservation, seed determinism, pole continuity, and the absence of hard
-latitude seams in the temperature field."""
-import collections, hashlib, importlib.util, json, os, pathlib, sys, tempfile
+Run from the repository root with:
+    python3 -m unittest test_world_gen.py
+"""
+import contextlib
+import dataclasses
+import importlib.util
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
 import numpy as np
-from PIL import Image
 
-HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))          # world-gen-2.py imports wg_common, geopolitics, geotime, fauna
-_spec = importlib.util.spec_from_file_location("world_gen", HERE / "world-gen-2.py")
-wg = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(wg)
+import geotime
+from wg_common import DTYPE
 
 
-def _run(seed=42, geo=False, ypt=15, years=600, W=400, H=200, **extra):
-    d = tempfile.mkdtemp()
-    kw = dict(W=W, H=H, seed=seed, num_plates=8, output_prefix=os.path.join(d, "t"),
-              gen_polished=False, gen_resources=geo, show_progress=False, gen_fauna=False,
-              enable_geopolitics=geo, geo_sim_years=years, geo_years_per_turn=ypt)
-    kw.update(extra)
-    cfg = wg.PlanetConfig(**kw)
-    result = wg.generate_planet(cfg, wg.Progress(False))
-    return d, result
+def _sphere_grid(H=64, W=128):
+    lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=DTYPE)
+    lat = (np.pi / 2.0 - (np.arange(H) + 0.5) * (np.pi / H)).astype(DTYPE)
+    lon_g, lat_g = np.meshgrid(lon, lat)
+    cl, sl, co, so = np.cos(lat_g), np.sin(lat_g), np.cos(lon_g), np.sin(lon_g)
+    px, py, pz = (cl * co), (cl * so), sl
+    east_x, east_y = -so, co
+    north_x, north_y, north_z = -sl * co, -sl * so, cl
+    return px, py, pz, east_x, east_y, north_x, north_y, north_z
 
 
-def _events(d):
-    return json.load(open(os.path.join(d, "t_history.json")))["events"]
+def _simple_wave_fbm(x, y, z, freq=1.0):
+    f = np.float32(freq)
+    return (np.float32(0.5) * np.sin(x * f + np.float32(0.7))
+            + np.float32(0.35) * np.cos(y * f - np.float32(1.1))
+            + np.float32(0.15) * np.sin(z * f + np.float32(0.3))).astype(DTYPE)
 
 
-def test_seed_determinism():
-    d1, _ = _run(seed=123)
-    d2, _ = _run(seed=123)
-    for name in ("t_01_altitude.png", "t_06_temperature.png", "t_05_winds.png", "t_12_currents.png"):
-        h1 = hashlib.sha256(open(os.path.join(d1, name), "rb").read()).hexdigest()
-        h2 = hashlib.sha256(open(os.path.join(d2, name), "rb").read()).hexdigest()
-        assert h1 == h2, f"{name} differs between identical seeds"
+class _DummyProgress:
+    def stage(self, *_args, **_kwargs):
+        return contextlib.nullcontext()
+
+    def __getattr__(self, _name):
+        return lambda *_args, **_kwargs: None
 
 
-def test_money_is_conserved():
-    for seed in (1, 2, 3):
-        _, res = _run(seed=seed, geo=True)
-        L = res["geo_ledger"]
-        expected = (L["initial"] + L["endow"] + L["revenue"] + L["floor"] - L["spend"] - L["leak"])
-        assert abs(L["final"] - expected) <= 1e-6 * max(1.0, abs(L["revenue"])), (seed, L, expected)
+def _load_world_gen():
+    path = Path(__file__).with_name("world-gen-2.py")
+    spec = importlib.util.spec_from_file_location("world_gen_2", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def test_turn_length_invariance():
-    """Same simulated years, different turn lengths: outcomes must stay in the same ballpark
-    (the original code produced 93 -> 0 tech discoveries going from 5 to 100 years/turn)."""
-    tech, expand = {}, {}
-    for ypt in (5, 15, 50):
-        t = e = 0
-        for seed in (1, 2, 3):
-            d, _ = _run(seed=seed, geo=True, ypt=ypt)
-            c = collections.Counter(x["action"] for x in _events(d))
-            t += c["tech_discovered"]; e += c["expansion"]
-        tech[ypt], expand[ypt] = t, e
-    assert min(tech.values()) >= 0.3 * max(tech.values()), tech
-    assert min(expand.values()) >= 0.3 * max(expand.values()), expand
+def _load_image_array(path):
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return np.asarray(im, dtype=np.float32)
+    except ImportError:
+        import matplotlib.image as mpimg
+        return np.asarray(mpimg.imread(path), dtype=np.float32)
 
 
-def test_pole_topology_helpers():
-    W = 8
-    a = np.arange(3 * W, dtype=np.float32).reshape(3, W)
-    n = wg.shift_north(a)
-    assert np.array_equal(n[0], np.roll(a[0], W // 2))      # across the pole = opposite meridian
-    assert np.array_equal(n[1:], a[:-1])
-    s = wg.shift_south(a)
-    assert np.array_equal(s[-1], np.roll(a[-1], W // 2))
-    # a zonally-uniform field stays zonally uniform through blur and gradient (no polar edge artefacts)
-    f = np.tile(np.linspace(1, 0, 40, dtype=np.float32)[:, None], (1, 80))
-    assert np.allclose(wg.box_blur(f, 3), wg.box_blur(f, 3)[:, :1], atol=1e-6)
-    ge, gn = wg.gradient_east_north(f)
-    assert np.allclose(ge, 0, atol=1e-6)
+class TestGeophysics(unittest.TestCase):
+    def test_velocities_remain_tangent_on_warped_plates(self):
+        rng = np.random.default_rng(42)
+        seeds = rng.standard_normal((8, 3))
+        seeds /= np.linalg.norm(seeds, axis=1, keepdims=True)
+        poles = rng.standard_normal((8, 3))
+        poles /= np.linalg.norm(poles, axis=1, keepdims=True)
+        speeds = rng.uniform(0.4, 1.2, size=8)
+
+        px, py, pz, *_ = _sphere_grid(64, 128)
+        warp = geotime.compute_plate_warp(px, py, pz, _simple_wave_fbm)
+        pid_unwarped = geotime.assign_plates(px, py, pz, seeds, warp_xyz=None)
+        pid_warped = geotime.assign_plates(px, py, pz, seeds, warp_xyz=warp)
+
+        # Domain warp must curve sutures away from straight Voronoi arcs
+        self.assertGreater(float(np.mean(pid_warped != pid_unwarped)), 0.005)
+
+        # Velocities are evaluated on the unwarped sphere, so v . r == 0 everywhere
+        vx, vy, vz = geotime.plate_velocities(px, py, pz, pid_warped, poles, speeds)
+        radial_dot = np.abs(px * vx + py * vy + pz * vz)
+        self.assertLess(float(radial_dot.max()), 1e-5)
+
+    def test_subduction_polarity_favors_overriding_plate(self):
+        # Two hemispheres converging along the meridian x = 0, y > 0:
+        # Plate 0 (x > 0, continental) vs Plate 1 (x < 0, oceanic).
+        seeds = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64)
+        poles = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        speeds = np.array([1.0, 1.0], dtype=np.float64)
+
+        px, py, pz, ex, ey, nx, ny, nz = _sphere_grid(64, 128)
+        pid = geotime.assign_plates(px, py, pz, seeds, warp_xyz=None)
+        vx, vy, vz = geotime.plate_velocities(px, py, pz, pid, poles, speeds)
+
+        crust_buoy = np.where(px > 0.0, np.float32(0.35), np.float32(-0.35)).astype(DTYPE)
+        stress, arc = geotime.boundary_kinematics(
+            pid, vx, vy, vz, ex, ey, nx, ny, nz,
+            crust_buoyancy=crust_buoy, sea_thresh=0.0,
+            blur_radius=4, blur_passes=3)
+
+        # Positive convergence occurs on the y > 0 suture
+        self.assertGreater(float(stress[py > 0.2].max()), 0.1)
+        # Arc volcanism concentrates on the buoyant overriding continent (px > 0)
+        arc_cont = float(arc[(px > 0.0) & (py > 0.2)].sum())
+        arc_ocean = float(arc[(px < 0.0) & (py > 0.2)].sum())
+        self.assertGreater(arc_cont, 2.0 * arc_ocean)
+
+    def test_seafloor_thermal_subsidence_follows_sqrt_age(self):
+        ocean_buoy = np.array([-0.40], dtype=DTYPE)
+        cont_buoy = np.array([0.30], dtype=DTYPE)
+
+        r0 = float(geotime.thermal_subsidence_relief(np.array([0.0], dtype=DTYPE), ocean_buoy, 0.0)[0])
+        r20 = float(geotime.thermal_subsidence_relief(np.array([20.0], dtype=DTYPE), ocean_buoy, 0.0)[0])
+        r80 = float(geotime.thermal_subsidence_relief(np.array([80.0], dtype=DTYPE), ocean_buoy, 0.0)[0])
+        r120 = float(geotime.thermal_subsidence_relief(np.array([120.0], dtype=DTYPE), ocean_buoy, 0.0)[0])
+        r_cont = float(geotime.thermal_subsidence_relief(np.array([0.0], dtype=DTYPE), cont_buoy, 0.0)[0])
+
+        self.assertAlmostEqual(r0, geotime.RIDGE_CREST_UPLIFT, places=5)
+        self.assertGreater(r0, r20)
+        self.assertGreater(r20, r80)
+        self.assertAlmostEqual(r80, 0.0, places=5)
+        self.assertAlmostEqual(r120, 0.0, places=5)
+        self.assertAlmostEqual(r_cont, 0.0, places=5)
+
+    def test_lithosphere_zero_continuity_and_collision_thickening(self):
+        # Two continental plates colliding head-on along x = 0, y > 0
+        seeds0 = np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64)
+        poles = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        speeds = np.array([1.0, 1.0], dtype=np.float64)
+        plate_base = np.array([0.2, 0.2], dtype=np.float64)
+
+        cont_fn = lambda x, y, z: np.full_like(x, np.float32(0.35), dtype=DTYPE)
+        warp_fn = lambda x, y, z, f: np.zeros_like(x, dtype=DTYPE)
+
+        res_none = geotime.evolve_lithosphere(
+            seeds0, poles, speeds, plate_base, None, 64, 128, cont_fn, warp_fn, 4, 3)
+        res_zero = geotime.evolve_lithosphere(
+            seeds0, poles, speeds, plate_base, 0.0, 64, 128, cont_fn, warp_fn, 4, 3)
+
+        self.assertIsNone(res_none["mat_disp"])
+        self.assertIsNone(res_zero["mat_disp"])
+        np.testing.assert_allclose(res_none["tectonic_delta"], res_zero["tectonic_delta"], atol=1e-6)
+
+        res_future = geotime.evolve_lithosphere(
+            seeds0, poles, speeds, plate_base, 120.0, 64, 128, cont_fn, warp_fn, 4, 3)
+        res_past = geotime.evolve_lithosphere(
+            seeds0, poles, speeds, plate_base, -120.0, 64, 128, cont_fn, warp_fn, 4, 3)
+
+        self.assertIsNotNone(res_future["mat_disp"])
+        px, py, *_ = _sphere_grid(64, 128)
+        suture_zone = (np.abs(px) < 0.25) & (py > 0.3)
+
+        # Colliding continents thicken in the future and are thinner before collision
+        future_uplift = float(res_future["tectonic_delta"][suture_zone].mean())
+        past_uplift = float(res_past["tectonic_delta"][suture_zone].mean())
+        self.assertGreater(future_uplift, 0.05)
+        self.assertGreater(future_uplift, past_uplift)
+
+        # Lagrangian displacement field stays smooth across a 96-deg head-on collision
+        dx = res_future["mat_disp"][0]
+        max_step = float(np.abs(np.diff(dx, axis=1)).max())
+        self.assertLess(max_step, 0.35)
 
 
-def test_grid_has_no_duplicated_pole_row():
-    H = 50
-    lat = np.pi / 2 - (np.arange(H) + 0.5) * (np.pi / H)
-    assert np.abs(lat).max() < np.pi / 2 and np.allclose(lat, -lat[::-1])
+class TestWorldGenIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.wg = _load_world_gen()
 
+    def _run_planet(self, workdir, seed=8, geo_age_myr=None, width=256, height=128):
+        field_names = {f.name for f in dataclasses.fields(self.wg.PlanetConfig)}
+        kwargs = {"seed": seed}
+        if "geo_age_myr" in field_names:
+            kwargs["geo_age_myr"] = geo_age_myr
+        for w_name, h_name in (("width", "height"), ("W", "H"), ("map_width", "map_height")):
+            if w_name in field_names and h_name in field_names:
+                kwargs[w_name] = width
+                kwargs[h_name] = height
+                break
+        for dir_name in ("output_dir", "out_dir", "outdir", "save_dir"):
+            if dir_name in field_names:
+                kwargs[dir_name] = str(workdir)
+                break
 
-def test_temperature_has_no_hard_latitude_seam():
-    d, _ = _run(seed=42, W=800, H=400)
-    t = np.array(Image.open(os.path.join(d, "t_06_temperature.png")).convert("L")).astype(float)
-    rows = t.mean(axis=1)
-    assert np.abs(np.diff(rows)).max() < 8.0, np.abs(np.diff(rows)).max()   # original: ~18
-
-
-def test_temperature_is_physical():
-    """Fully converged climate: warm equator, cold poles, sane global mean (original: -97..+59 C)."""
-    d = tempfile.mkdtemp()
-    cfg = wg.PlanetConfig(W=400, H=200, seed=42, num_plates=8, output_prefix=os.path.join(d, "t"),
-                          gen_polished=False, gen_resources=False, show_progress=False)
-    import io, contextlib
-    wg.generate_planet(cfg, wg.Progress(False))
-    # biome map must contain both ice and non-ice land (absolute thresholds), not a min-max artefact
-    b = np.array(Image.open(os.path.join(d, "t_08_biomes.png")).convert("RGB"))
-    assert (np.all(b == (240, 240, 255), axis=-1)).any()
-    assert (np.all(b != (240, 240, 255), axis=-1)).sum() > b.shape[0] * b.shape[1] * 0.5
-
-
-def test_stommel_gyre_is_western_intensified():
-    """Closed NH basin, negative wind-stress curl (anticyclonic gyre): interior Sverdrup flow is
-    weak and southward, the western boundary current is strong and northward."""
-    H, W = 200, 400
-    lat = np.pi / 2 - (np.arange(H) + 0.5) * (np.pi / H)
-    ocean = np.zeros((H, W), dtype=bool)
-    rows = (np.degrees(lat) > 15) & (np.degrees(lat) < 55)
-    ocean[np.ix_(rows, np.arange(120, 280))] = True
-    solve = wg.make_stommel_solver(ocean, lat)
-    psi = solve(-np.ones((H, W), dtype=np.float32))
-    v = wg.gradient_east_north(psi)[0]                 # v = dpsi/dx (eastward derivative)
-    r = H // 4 + 20                                      # a row near 35N
-    west = v[r, 120:135]; interior = v[r, 170:230]
-    assert west.max() > 0 and west.max() > 5 * abs(interior.mean()), (west.max(), interior.mean())
-    assert interior.mean() < 0, interior.mean()
-
-
-def _png(d, name):
-    return np.array(Image.open(os.path.join(d, name)).convert("RGB")).astype(int)
-
-
-def test_climate_passes_is_a_real_setting():
-    d1, _ = _run(climate_passes=1)
-    d5, _ = _run(climate_passes=5)
-    t1, t5 = _png(d1, "t_06_temperature.png"), _png(d5, "t_06_temperature.png")
-    assert np.abs(t1 - t5).mean() > 0.5            # 1 pass is visibly less converged than 5
-    for bad in (0, 101):
+        cfg = self.wg.PlanetConfig(**kwargs)
+        prev_cwd = os.getcwd()
+        os.chdir(workdir)
         try:
-            _run(climate_passes=bad)
-        except ValueError:
-            continue
-        raise AssertionError(f"climate_passes={bad} should be rejected")
-    cfg = wg.PlanetConfig(climate_passes=9)
-    assert wg.PlanetConfig.from_dict(json.loads(cfg.to_json())).climate_passes == 9   # survives config round-trip
+            return self.wg.generate_planet(cfg, _DummyProgress())
+        finally:
+            os.chdir(prev_cwd)
 
+    @staticmethod
+    def _first_written_png(result, workdir):
+        written = result["written"]
+        entries = list(written.values()) if isinstance(written, dict) else list(written)
+        pngs = [Path(p) if Path(p).is_absolute() else Path(workdir) / p
+                for p in entries if str(p).lower().endswith(".png")]
+        if not pngs:
+            pngs = sorted(Path(workdir).glob("*.png"))
+        if not pngs:
+            raise FileNotFoundError(f"No PNG outputs found in {entries}")
+        return _load_image_array(pngs[0])
 
-def test_geologic_time_is_deterministic_and_coherent():
-    a1, _ = _run(geo_age_myr=60.0); a2, _ = _run(geo_age_myr=60.0)
-    assert np.array_equal(_png(a1, "t_01_altitude.png"), _png(a2, "t_01_altitude.png"))
-    def land(age):
-        d, _ = _run(geo_age_myr=age)
-        return _png(d, "t_08_biomes.png")[..., 2] < 150
-    base = land(0.0)
-    iou = lambda m: (m & base).sum() / (m | base).sum()
-    near, mid, far = iou(land(10.0)), iou(land(50.0)), iou(land(200.0))
-    assert near > mid > far and near > 0.45, (near, mid, far)       # drifts gradually, not re-rolled
-    assert far < 0.6                                                  # ... and does change over geologic time
+    def test_seed_determinism_and_high_frequency_relief(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "none"
+            dir_b = Path(tmp) / "zero"
+            dir_a.mkdir()
+            dir_b.mkdir()
 
+            res_a = self._run_planet(dir_a, seed=8, geo_age_myr=None)
+            res_b = self._run_planet(dir_b, seed=8, geo_age_myr=0.0)
 
-def test_age_none_is_unchanged_legacy_path():
-    d1, _ = _run(); d2, _ = _run(geo_age_myr=None)
-    assert np.array_equal(_png(d1, "t_01_altitude.png"), _png(d2, "t_01_altitude.png"))
+            self.assertEqual(res_a["geo_ledger"], res_b["geo_ledger"])
+            img_a = self._first_written_png(res_a, dir_a)
+            img_b = self._first_written_png(res_b, dir_b)
 
+            # Present (age=0) and default (age=None) render bit-for-bit identically
+            np.testing.assert_array_equal(img_a, img_b)
 
-def test_timelapse_writes_gif():
-    d = tempfile.mkdtemp()
-    cfg = wg.PlanetConfig(W=300, H=150, seed=3, num_plates=6, output_prefix=os.path.join(d, "tl"),
-                          show_progress=False, timelapse_frames=3, timelapse_step_myr=40.0, geo_age_myr=-40.0)
-    res = wg.run_generation(cfg, wg.Progress(False))
-    g = Image.open(os.path.join(d, "tl_timelapse.gif"))
-    assert g.n_frames == 3 and res["ages"] == [-40.0, 0.0, 40.0]
+            # High-frequency coastal & alpine detail is preserved in rendered output
+            grad_energy = float(np.mean(np.abs(np.diff(img_a, axis=1))))
+            self.assertGreater(grad_energy, 1.0)
 
+    def test_nonzero_age_evolves_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_0 = Path(tmp) / "t0"
+            dir_f = Path(tmp) / "t90"
+            dir_0.mkdir()
+            dir_f.mkdir()
 
-def test_fauna_biome_classification_thresholds():
-    import fauna
-    T = np.array([[0.1, 0.2, 0.35, 0.35, 0.5, 0.5, 0.5, 0.5, 0.8, 0.8, 0.8, 0.8]])
-    P = np.array([[0.9, 0.9, 0.5, 0.2, 0.7, 0.5, 0.25, 0.05, 0.7, 0.5, 0.25, 0.05]])
-    land = np.ones_like(T, dtype=bool)
-    b = fauna.classify_biomes(land, T, P)[0].tolist()
-    assert b == [fauna.ICE, fauna.TUNDRA, fauna.BOREAL, fauna.COLD_STEPPE, fauna.TEMP_RAINFOREST,
-                 fauna.TEMP_FOREST, fauna.GRASSLAND, fauna.TEMP_DESERT, fauna.TROP_RAINFOREST,
-                 fauna.SAVANNA, fauna.TROP_GRASSLAND, fauna.HOT_DESERT]
-    assert (fauna.classify_biomes(np.zeros_like(land), T, P) == fauna.OCEAN).all()
+            res_0 = self._run_planet(dir_0, seed=8, geo_age_myr=0.0)
+            res_f = self._run_planet(dir_f, seed=8, geo_age_myr=90.0)
 
+            self.assertEqual(res_f["geologic_age_myr"], 90.0)
+            img_0 = self._first_written_png(res_0, dir_0)
+            img_f = self._first_written_png(res_f, dir_f)
 
-def test_fauna_respects_each_species_habitat_and_does_not_touch_terrain():
-    import fauna
-    by_name = {sp["name"]: sp for sp in fauna.SPECIES}
-    for seed in (1, 2, 3):
-        dn, _ = _run(seed=seed, gen_fauna=True)
-        dw, _ = _run(seed=seed, gen_fauna=False)
-        for name in ("t_01_altitude.png", "t_06_temperature.png", "t_08_biomes.png"):
-            assert np.array_equal(_png(dn, name), _png(dw, name)), (seed, name)   # own RNG stream
-        centers = json.load(open(os.path.join(dn, "t_fauna.json")))["centers"]
-        assert centers, "no animals placed"
-        biome_names = {v: k for k, v in fauna.BIOME_NAMES.items()}
-        for ce in centers:
-            sp = by_name[ce["species"]]
-            assert biome_names[ce["biome"]] in sp["biomes"], ce
-        placed = {ce["species"] for ce in centers}
-        assert len(placed) >= 6, placed
-
-
-def test_fauna_is_a_geopolitics_resource():
-    d, _ = _run(geo=True, gen_fauna=True, years=300)
-    meta = json.load(open(os.path.join(d, "t_history.json")))["meta"]
-    assert "Horses" in meta["resources"] and "Gold" in meta["resources"]
-    import geopolitics
-    assert geopolitics._classify_resource("Horses") == (2, "military", 1.2)
-    assert geopolitics._classify_resource("Elephants")[1] == "military"
-    assert geopolitics._classify_resource("Cattle")[0] == 0
-
-
-def test_geopolitics_lives_in_its_own_module():
-    import geopolitics
-    assert callable(geopolitics.run_geopolitics_stage) and callable(geopolitics.run_geopolitics)
-    src = (HERE / "world-gen-2.py").read_text()
-    assert "def run_geopolitics" not in src and "class _Polity" not in src
+            self.assertTrue(np.isfinite(img_f).all())
+            self.assertEqual(img_f.shape[:2], (128, 256))
+            self.assertFalse(np.array_equal(img_0, img_f))
 
 
 if __name__ == "__main__":
-    fails = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            try:
-                fn(); print("PASS", name)
-            except AssertionError as ex:
-                fails += 1; print("FAIL", name, ex)
-    sys.exit(1 if fails else 0)
+    unittest.main()

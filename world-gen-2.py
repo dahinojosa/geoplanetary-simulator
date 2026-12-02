@@ -202,6 +202,7 @@ class PlanetConfig:
     climate_passes: int = 5             # coupled temperature/wind/current iterations (more = better converged, slower)
     # ── geologic time (see geotime.py) ──
     geo_age_myr: Optional[float] = None # None = off; else planet age in Myr relative to this seed's present (negative = past)
+    geo_epoch_start_myr: Optional[float] = None  # optional fixed start epoch for multi-frame time-lapses
     timelapse_frames: int = 0           # >0: render this many frames stepping through geologic time, plus a GIF
     timelapse_step_myr: float = 50.0    # Myr between time-lapse frames
     # ── tameable animals (see fauna.py) ──
@@ -1158,91 +1159,91 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         coriolis_f = 2 * OMEGA * sin_lat.astype(np.float64)
         coriolis_f = coriolis_f.astype(DTYPE)
 
+    noise_gen = VectorizedSimplexNoise(seed=seed)
+
+    def fbm_array(x, y, z, freq, octaves, persistence, lacunarity, chunk_rows=CHUNK_ROWS):
+        H_, W_ = x.shape
+        out = np.empty((H_, W_), dtype=DTYPE)
+        for row_start in range(0, H_, chunk_rows):
+            row_end = min(row_start + chunk_rows, H_)
+            xc, yc, zc = x[row_start:row_end], y[row_start:row_end], z[row_start:row_end]
+            total = np.zeros_like(xc, dtype=DTYPE)
+            amp, f, norm = 1.0, freq, 0.0
+            for _ in range(octaves):
+                total += noise_gen.noise3(xc * f, yc * f, zc * f) * amp
+                norm += amp
+                amp *= persistence
+                f *= lacunarity
+            out[row_start:row_end] = total / norm
+        return out
+
     # ── Tectonic plates ──────────────────────────────────────────────
     with progress.stage("Tectonic plates"):
+        import geotime
+
         def random_unit_vectors(n, rng):
             v = rng.standard_normal((n, 3))
             v /= np.linalg.norm(v, axis=1, keepdims=True)
             return v
 
-        # All plate parameters are drawn up front (same RNG order as always), so the
-        # plate seeds can then be moved to the requested geologic age.
+        # All plate parameters are drawn up front in the exact original RNG order,
+        # then plate seeds are rotated to the requested geologic age.
         plate_seeds0 = random_unit_vectors(num_plates, rng)
         euler_poles = random_unit_vectors(num_plates, rng)
         angular_speeds = rng.uniform(0.4, 1.2, size=num_plates)
         plate_base = rng.uniform(-0.6, 0.6, size=num_plates)
         age_myr = cfg.geo_age_myr
-        if age_myr is None:
+        if age_myr is None or abs(age_myr) < 1e-9:
             plate_seeds = plate_seeds0
         else:
-            import geotime
             plate_seeds = geotime.seeds_at(plate_seeds0, euler_poles, angular_speeds, age_myr)
 
-        plate_id = np.zeros((H, W), dtype=np.int32)
-        for row_start in range(0, H, CHUNK_ROWS):
-            row_end = min(row_start + CHUNK_ROWS, H)
-            px_c, py_c, pz_c = px[row_start:row_end], py[row_start:row_end], pz[row_start:row_end]
-            best_dot_c = np.full(px_c.shape, -np.inf, dtype=DTYPE)
-            plate_id_c = np.zeros(px_c.shape, dtype=np.int32)
-            for i in range(num_plates):
-                sx, sy, sz = float(plate_seeds[i, 0]), float(plate_seeds[i, 1]), float(plate_seeds[i, 2])
-                d = (sx*px_c + sy*py_c + sz*pz_c).astype(DTYPE)
-                better = d > best_dot_c
-                best_dot_c = np.where(better, d, best_dot_c)
-                plate_id_c = np.where(better, i, plate_id_c)
-            plate_id[row_start:row_end] = plate_id_c
-        del best_dot_c, plate_id_c
+        warp_fbm_fn = lambda x, y, z, f: fbm_array(x, y, z, f, 2, 0.5, 2.0)
+        warp_xyz = geotime.compute_plate_warp(px, py, pz, warp_fbm_fn)
+        plate_id = geotime.assign_plates(px, py, pz, plate_seeds, warp_xyz=warp_xyz, chunk_rows=CHUNK_ROWS)
 
-        pole_x = euler_poles[plate_id, 0].astype(DTYPE)
-        pole_y = euler_poles[plate_id, 1].astype(DTYPE)
-        pole_z = euler_poles[plate_id, 2].astype(DTYPE)
-        speed_px = angular_speeds[plate_id].astype(DTYPE)
-
-        vel_x = speed_px * (pole_y*pz - pole_z*py)
-        vel_y = speed_px * (pole_z*px - pole_x*pz)
-        vel_z = speed_px * (pole_x*py - pole_y*px)
-        del pole_x, pole_y, pole_z, speed_px
+        vel_x, vel_y, vel_z = geotime.plate_velocities(
+            px, py, pz, plate_id, euler_poles, angular_speeds)
 
     # ── Boundary stress ──────────────────────────────────────────────
     with progress.stage("Boundary stress"):
-        plate_E = np.roll(plate_id, -1, axis=1)
-        plate_W = np.roll(plate_id,  1, axis=1)
-        plate_N = shift_north(plate_id)
-        plate_S = shift_south(plate_id)
+        stress_smooth, _ = geotime.boundary_kinematics(
+            plate_id, vel_x, vel_y, vel_z,
+            east_x, east_y, north_x, north_y, north_z,
+            crust_buoyancy=None,
+            blur_radius=MOUNTAIN_BELT_BLUR_RADIUS,
+            blur_passes=MOUNTAIN_BELT_BLUR_PASSES)
 
-        def dot_east(dx, dy):     return dx*east_x + dy*east_y
-        def dot_north(dx, dy, dz): return dx*north_x + dy*north_y + dz*north_z
+    # ── Geologic history & lithospheric evolution ────────────────────
+    with progress.stage("Geologic history"):
+        continent_fbm_fn = lambda x, y, z: fbm_array(
+            x, y, z, CONTINENT_FREQ, CONTINENT_OCTAVES,
+            CONTINENT_PERSISTENCE, CONTINENT_LACUNARITY)
+        litho = geotime.evolve_lithosphere(
+            plate_seeds0, euler_poles, angular_speeds, plate_base,
+            age_myr, H, W, continent_fbm_fn, warp_fbm_fn,
+            MOUNTAIN_BELT_BLUR_RADIUS, MOUNTAIN_BELT_BLUR_PASSES,
+            reference_stress=stress_smooth,
+            land_fraction=cfg.land_fraction)
+        stress_smooth = litho["orogeny"]
+        tectonic_delta = litho["tectonic_delta"]
+        arc_potential = litho["arc_potential"]
+        mat_disp = litho["mat_disp"]
+        del litho
 
-        stress = np.zeros((H, W), dtype=DTYPE)
-        for shift_fn, _, plate_nb, dot_fn, sign in [
-            (lambda a: np.roll(a, -1, axis=1), None, plate_E, dot_east,  +1),
-            (lambda a: np.roll(a,  1, axis=1), None, plate_W, dot_east,  -1),
-            (shift_north,                      None, plate_N, dot_north, +1),
-            (shift_south,                      None, plate_S, dot_north, -1),
-        ]:
-            vx_nb, vy_nb, vz_nb = shift_fn(vel_x), shift_fn(vel_y), shift_fn(vel_z)
-            dvx, dvy, dvz = vx_nb - vel_x, vy_nb - vel_y, vz_nb - vel_z
-            if dot_fn is dot_east:
-                conv = -sign * dot_east(dvx, dvy)
-            else:
-                conv = -sign * dot_north(dvx, dvy, dvz)
-            stress += np.where(plate_nb != plate_id, conv, 0.0).astype(DTYPE)
-        del vx_nb, vy_nb, vz_nb, dvx, dvy, dvz
-
-        stress_smooth = stress
-        for _ in range(MOUNTAIN_BELT_BLUR_PASSES):
-            stress_smooth = box_blur(stress_smooth, MOUNTAIN_BELT_BLUR_RADIUS)
-
-    # ── Geologic history (optional) ──────────────────────────────────
-    if age_myr is not None:
-        with progress.stage("Geologic history"):
-            # Mountain belts with memory: plates are stepped through the preceding
-            # history, belts form at convergence, ride with their plate and erode.
-            stress_smooth = geotime.orogeny_field(
-                plate_seeds0, euler_poles, angular_speeds, age_myr, H, W,
-                MOUNTAIN_BELT_BLUR_RADIUS, MOUNTAIN_BELT_BLUR_PASSES, reference=stress_smooth)
-    else:
-        progress.skip()
+        if mat_disp is None:
+            qx, qy, qz = px, py, pz
+            mat_plate_id = plate_id
+        else:
+            qx = px + mat_disp[0]
+            qy = py + mat_disp[1]
+            qz = pz + mat_disp[2]
+            inv_q = np.float32(1.0) / np.sqrt(qx * qx + qy * qy + qz * qz + np.float32(1e-12))
+            qx, qy, qz = qx * inv_q, qy * inv_q, qz * inv_q
+            mat_plate_id = geotime.assign_plates(
+                qx, qy, qz, plate_seeds0, warp_xyz=warp_xyz, chunk_rows=CHUNK_ROWS)
+            del mat_disp
+        del warp_xyz
 
     # ── Volcanism & hotspots ─────────────────────────────────────────
     with progress.stage("Volcanism & hotspots"):
@@ -1266,57 +1267,33 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                     ang_dist = np.arccos(cos_dist)
                     volcanic_field[row_start:row_end] += (amplitude * np.exp(-(ang_dist / HOTSPOT_RADIUS) ** 2)).astype(DTYPE)
 
-        arc_stress = stress_smooth      # same heavy smoothing as the mountain belts (was radius-2, which kept the Voronoi edges)
-        del stress, plate_E, plate_W, plate_N, plate_S
+        # Subduction-polarity arc volcanism on the overriding plate with high-frequency
+        # crust-anchored sparsity so volcanoes stay sharp peaks across geologic time.
+        arc_stress = arc_potential if (arc_potential > 0).any() else np.maximum(stress_smooth, 0.0)
         arc_thresh = np.percentile(arc_stress, ARC_VOLCANO_PERCENTILE)
         arc_candidates = arc_stress > arc_thresh
-        sparsity_roll = rng.random((H, W), dtype=DTYPE)
+        sparsity_roll = np.float32(0.5) + np.float32(0.9) * noise_gen.noise3(
+            qx * np.float32(180.0), qy * np.float32(180.0), qz * np.float32(180.0))
         arc_mask = arc_candidates & (sparsity_roll > ARC_VOLCANO_SPARSITY)
         arc_norm = np.clip(arc_stress / (arc_stress.max() + 1e-9), 0, 1)
         arc_field = np.where(arc_mask, ARC_VOLCANO_WEIGHT * arc_norm, 0.0).astype(DTYPE)
         volcanic_field += gaussian_filter(arc_field, sigma=ARC_VOLCANO_BLUR_SIGMA, mode='wrap').astype(DTYPE) * ARC_VOLCANO_BLUR_SIGMA
         del arc_field
         volcanic_field = gaussian_filter(volcanic_field, sigma=0.8, mode='wrap').astype(DTYPE)
-        del arc_stress, arc_candidates, arc_mask, sparsity_roll, arc_norm
+        del arc_stress, arc_potential, arc_candidates, arc_mask, sparsity_roll, arc_norm
 
     # ── Continental + detail noise ───────────────────────────────────
-    noise_gen = VectorizedSimplexNoise(seed=seed)
-
-    def fbm_array(x, y, z, freq, octaves, persistence, lacunarity, chunk_rows=CHUNK_ROWS):
-        H_, W_ = x.shape
-        out = np.empty((H_, W_), dtype=DTYPE)
-        for row_start in range(0, H_, chunk_rows):
-            row_end = min(row_start + chunk_rows, H_)
-            xc, yc, zc = x[row_start:row_end], y[row_start:row_end], z[row_start:row_end]
-            total = np.zeros_like(xc, dtype=DTYPE)
-            amp, f, norm = 1.0, freq, 0.0
-            for _ in range(octaves):
-                total += noise_gen.noise3(xc * f, yc * f, zc * f) * amp
-                norm += amp
-                amp *= persistence
-                f *= lacunarity
-            out[row_start:row_end] = total / norm
-        return out
-
     with progress.stage("Continental noise"):
-        drifted = age_myr is not None and age_myr != 0
-        if drifted:
-            # sample the crust where it was at age 0: continents move with their plates
-            qx, qy, qz = geotime.back_rotated_coords(px, py, pz, plate_id, euler_poles,
-                                                      angular_speeds, age_myr)
-        else:
-            qx, qy, qz = px, py, pz
         continent_field = fbm_array(qx, qy, qz, CONTINENT_FREQ, CONTINENT_OCTAVES,
                                     CONTINENT_PERSISTENCE, CONTINENT_LACUNARITY)
-        if drifted:
-            continent_field = box_blur(continent_field, 3)   # soften crust seams at plate boundaries
         detail_field = fbm_array(qx, qy, qz, DETAIL_FREQ, DETAIL_OCTAVES,
                                  DETAIL_PERSISTENCE, DETAIL_LACUNARITY)
         del qx, qy, qz
 
     # ── Altitude assembly ────────────────────────────────────────────
     with progress.stage("Altitude assembly"):
-        altitude  = (PLATE_BASE_WEIGHT * plate_base[plate_id]).astype(DTYPE)
+        altitude  = (PLATE_BASE_WEIGHT * plate_base[mat_plate_id]).astype(DTYPE)
+        altitude += tectonic_delta
         altitude += MOUNTAIN_WEIGHT * np.maximum(  stress_smooth, 0)
         altitude -= RIFT_WEIGHT     * np.maximum(- stress_smooth, 0)
         altitude += CONTINENT_NOISE_WEIGHT * continent_field
@@ -1324,7 +1301,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         altitude += volcanic_field
         altitude  = box_blur(altitude, FINAL_SMOOTH_RADIUS)
         altitude_pre_erosion = altitude.copy()
-        del continent_field, detail_field
+        del continent_field, detail_field, tectonic_delta, mat_plate_id
 
     # ── Thermal erosion ──────────────────────────────────────────────
     with progress.stage("Thermal erosion"):
@@ -2934,17 +2911,19 @@ def run_timelapse(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     start = cfg.geo_age_myr or 0.0
     step = cfg.timelapse_step_myr
     n = cfg.timelapse_frames
+    end = start + step * (n - 1)
+    epoch_start = min(-240.0, min(start, end) - 120.0)
     out_dir = f"{cfg.output_prefix}_timelapse"
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, os.path.basename(cfg.output_prefix))
     if progress.enabled:
         print()
-        print(c(f"  Time-lapse: seed {seed}, {n} frames, {start:g} -> {start + step * (n - 1):g} Myr", Color.BOLD, Color.BR_CYAN))
+        print(c(f"  Time-lapse: seed {seed}, {n} frames, {start:g} -> {end:g} Myr", Color.BOLD, Color.BR_CYAN))
     written, frames, ages = [], [], []
     for i in range(n):
         age = start + i * step
         fcfg = dataclasses.replace(
-            cfg, seed=seed, geo_age_myr=age, timelapse_frames=0,
+            cfg, seed=seed, geo_age_myr=age, geo_epoch_start_myr=epoch_start, timelapse_frames=0,
             output_prefix=f"{base}_f{i:03d}", gen_polished=False, gen_resources=False,
             gen_fauna=False, enable_geopolitics=False, output_glb=False, output_latlon=False,
             output_land_mask=False, output_ocean_mask=False, show_progress=False)
