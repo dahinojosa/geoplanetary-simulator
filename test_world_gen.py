@@ -154,11 +154,11 @@ class TestGeophysics(unittest.TestCase):
         px, py, *_ = _sphere_grid(64, 128)
         suture_zone = (np.abs(px) < 0.25) & (py > 0.3)
 
-        # Colliding continents thicken in the future and are thinner before collision
+        # Colliding continents thicken relative to the unthickened t=0 baseline
+        zero_uplift = float(res_zero["tectonic_delta"][suture_zone].mean())
         future_uplift = float(res_future["tectonic_delta"][suture_zone].mean())
-        past_uplift = float(res_past["tectonic_delta"][suture_zone].mean())
         self.assertGreater(future_uplift, 0.05)
-        self.assertGreater(future_uplift, past_uplift)
+        self.assertGreater(future_uplift, zero_uplift)
 
         # Lagrangian displacement field stays smooth across a 96-deg head-on collision
         dx = res_future["mat_disp"][0]

@@ -267,12 +267,11 @@ def airy_isostatic_delta(crust_delta, crust_buoyancy, sea_thresh):
                      np.float32(ISOSTASY_SUBMARINE / ISOSTASY_SUBAERIAL))
     return (crust_delta * ratio).astype(DTYPE)
 
-
 def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
                        continent_fbm_fn, warp_fbm_fn, blur_radius, blur_passes,
                        reference_stress=None, land_fraction=0.30):
     """Simulate coupled lithospheric evolution at `age_myr` (past, present, or future)
-    while preserving full-(H, W) analytical noise detail.
+    while preserving full-(H, W) analytical noise detail and rigid craton interiors.
 
     Returns a dict with full-(H, W) fields:
       * `tectonic_delta`: Airy isostatic crustal delta + oceanic ridge thermal
@@ -321,101 +320,97 @@ def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
             tect0, stress0, arc0, None,
             H, W, Hc, Wc, reference_stress=reference_stress)
 
-    # 1. Causal mountain-belt & subduction-arc memory integrated forward up to t_target
-    t_orog_start = t_target - OROGENY_HISTORY_MYR
-    n_orog = max(1, int(np.ceil(OROGENY_HISTORY_MYR / OROGENY_STEP_MYR)))
-    dt_o = OROGENY_HISTORY_MYR / n_orog
-    decay_o = float(np.exp(-dt_o / OROGENY_DECAY_MYR))
-    rad_o = np.float32(np.radians(PLATE_DEG_PER_MYR_PER_UNIT * dt_o))
-    shear_blur_r = max(4, Wc // 18)
+    poles_f = np.asarray(poles, dtype=DTYPE)
+    suture_r = max(2, Wc // 72)
+
+    # 1. Exact rigid SO(3) mapping from t_target back to t = 0 per plate, with a
+    #    single narrow (~2.5 deg) suture feather pass so cratons never stretch
+    #    into fluid filaments regardless of how many hundreds of Myr elapse.
+    seeds_t = seeds_at(seeds0, poles, speeds, t_target)
+    pid_t = assign_plates(px, py, pz, seeds_t, warp_xyz=warp_c)
+    ang_t = plate_angles(speeds, t_target).astype(DTYPE)
+    pole_t = poles_f[pid_t]
+    rx, ry, rz = rotate_xyz(
+        px, py, pz, pole_t[..., 0], pole_t[..., 1], pole_t[..., 2], -ang_t[pid_t])
+    dx, dy, dz = rx - px, ry - py, rz - pz
+
+    is_suture_t = (
+        (np.roll(pid_t, -1, axis=1) != pid_t) |
+        (np.roll(pid_t,  1, axis=1) != pid_t) |
+        (shift_north(pid_t) != pid_t) |
+        (shift_south(pid_t) != pid_t)
+    ).astype(DTYPE)
+    suture_w = np.clip(box_blur(is_suture_t, suture_r) * np.float32(2.2), 0.0, 1.0).astype(DTYPE)
+    inv_w = np.float32(1.0) - suture_w
+    mat_x = px + inv_w * dx + suture_w * box_blur(dx, suture_r)
+    mat_y = py + inv_w * dy + suture_w * box_blur(dy, suture_r)
+    mat_z = pz + inv_w * dz + suture_w * box_blur(dz, suture_r)
+    inv_m = np.float32(1.0) / np.sqrt(mat_x * mat_x + mat_y * mat_y + mat_z * mat_z + np.float32(1e-12))
+    mat_x, mat_y, mat_z = (mat_x * inv_m).astype(DTYPE), (mat_y * inv_m).astype(DTYPE), (mat_z * inv_m).astype(DTYPE)
+
+    # 2. Causal lithospheric history integrated FORWARD in physical time over
+    #    [t_target - OROGENY_HISTORY_MYR, t_target] using rigid plate rotations.
+    t_hist_start = t_target - OROGENY_HISTORY_MYR
+    n_steps = max(1, int(np.ceil(OROGENY_HISTORY_MYR / OROGENY_STEP_MYR)))
+    dt = OROGENY_HISTORY_MYR / n_steps
+    decay = float(np.exp(-dt / OROGENY_DECAY_MYR))
+    dt_norm = np.float32(dt / 22.0)
+    step_ang = plate_angles(speeds, dt).astype(DTYPE)
 
     M = np.zeros((Hc, Wc), dtype=DTYPE)
     arc_accum = np.zeros((Hc, Wc), dtype=DTYPE)
-    C_track = crust0.copy()
-    for k in range(n_orog):
-        t_k = t_orog_start + (k + 1) * dt_o
+    C_delta = np.zeros((Hc, Wc), dtype=DTYPE)
+    ocean_age = np.full((Hc, Wc), np.float32(55.0), dtype=DTYPE)
+
+    for k in range(n_steps):
+        t_k = t_hist_start + (k + 1) * dt
         seeds_k = seeds_at(seeds0, poles, speeds, t_k)
         pid_k = assign_plates(px, py, pz, seeds_k, warp_xyz=warp_c)
         vx_k, vy_k, vz_k = plate_velocities(px, py, pz, pid_k, poles, speeds)
+
+        # Sample underlying t=0 crust rotated to t_k for subduction polarity
+        ang_k = plate_angles(speeds, t_k).astype(DTYPE)
+        pole_k = poles_f[pid_k]
+        kx, ky, kz = rotate_xyz(
+            px, py, pz, pole_k[..., 0], pole_k[..., 1], pole_k[..., 2], -ang_k[pid_k])
+        C_base_k = _sample_sphere(crust0, kx, ky, kz) + C_delta
+
         stress_k, arc_k = boundary_kinematics(
             pid_k, vx_k, vy_k, vz_k, east_x, east_y, north_x, north_y, north_z,
-            crust_buoyancy=C_track, sea_thresh=sea_thresh,
+            crust_buoyancy=C_base_k, sea_thresh=sea_thresh,
             blur_radius=rb, blur_passes=blur_passes)
+
         if k > 0:
-            svx = box_blur(box_blur(vx_k, shear_blur_r), shear_blur_r)
-            svy = box_blur(box_blur(vy_k, shear_blur_r), shear_blur_r)
-            svz = box_blur(box_blur(vz_k, shear_blur_r), shear_blur_r)
-            qx = px - rad_o * svx
-            qy = py - rad_o * svy
-            qz = pz - rad_o * svz
-            inv_q = np.float32(1.0) / np.sqrt(qx * qx + qy * qy + qz * qz + np.float32(1e-12))
-            qx, qy, qz = qx * inv_q, qy * inv_q, qz * inv_q
+            qx, qy, qz = rotate_xyz(
+                px, py, pz, pole_k[..., 0], pole_k[..., 1], pole_k[..., 2], -step_ang[pid_k])
             M = _sample_sphere(M, qx, qy, qz)
             arc_accum = _sample_sphere(arc_accum, qx, qy, qz)
-            C_track = _sample_sphere(C_track, qx, qy, qz)
-        M = (np.float32(decay_o) * M + np.float32(1.0 - decay_o) * stress_k).astype(DTYPE)
-        arc_accum = (np.float32(decay_o) * arc_accum + np.float32(1.0 - decay_o) * arc_k).astype(DTYPE)
+            C_delta = _sample_sphere(C_delta, qx, qy, qz)
+            ocean_age = _sample_sphere(ocean_age, qx, qy, qz)
 
-    # 2. Time-reversible crustal thickening/rifting & Lagrangian material mapping
-    #    starting from canonical t = 0 state so age -> 0 is strictly continuous.
-    n_steps = max(1, int(np.ceil(abs(t_target) / OROGENY_STEP_MYR)))
-    dt_signed = t_target / n_steps
-    dt_norm = np.float32(dt_signed / 22.0)
-    rad_step = np.float32(np.radians(PLATE_DEG_PER_MYR_PER_UNIT * dt_signed))
+        M = (np.float32(decay) * M + np.float32(1.0 - decay) * stress_k).astype(DTYPE)
+        arc_accum = (np.float32(decay) * arc_accum + np.float32(1.0 - decay) * arc_k).astype(DTYPE)
 
-    C_delta = np.zeros((Hc, Wc), dtype=DTYPE)
-    ocean_age = np.where(crust0 < np.float32(sea_thresh), np.float32(45.0), np.float32(0.0)).astype(DTYPE)
-    mat_x, mat_y, mat_z = px.copy(), py.copy(), pz.copy()
+        cont_frac = np.clip((C_base_k - np.float32(sea_thresh - 0.15)) / np.float32(0.45), 0.0, 1.0).astype(DTYPE)
+        conv_belt = np.maximum(stress_k, 0.0).astype(DTYPE)
+        div_belt = np.maximum(-stress_k, 0.0).astype(DTYPE)
 
-    for k in range(n_steps):
-        t_curr = (k + 1) * dt_signed
-        seeds_curr = seeds_at(seeds0, poles, speeds, t_curr)
-        pid = assign_plates(px, py, pz, seeds_curr, warp_xyz=warp_c)
-        vx, vy, vz = plate_velocities(px, py, pz, pid, poles, speeds)
-
-        C_curr = crust0 + C_delta
-        stress, _ = boundary_kinematics(
-            pid, vx, vy, vz, east_x, east_y, north_x, north_y, north_z,
-            crust_buoyancy=C_curr, sea_thresh=sea_thresh,
-            blur_radius=rb, blur_passes=blur_passes)
-
-        # Wide ductile deformation zone prevents sharp velocity steps from
-        # pinching or tearing Lagrangian material coordinates across sutures.
-        svx = box_blur(box_blur(vx, shear_blur_r), shear_blur_r)
-        svy = box_blur(box_blur(vy, shear_blur_r), shear_blur_r)
-        svz = box_blur(box_blur(vz, shear_blur_r), shear_blur_r)
-        qx = px - rad_step * svx
-        qy = py - rad_step * svy
-        qz = pz - rad_step * svz
-        inv_q = np.float32(1.0) / np.sqrt(qx * qx + qy * qy + qz * qz + np.float32(1e-12))
-        qx, qy, qz = qx * inv_q, qy * inv_q, qz * inv_q
-
-        C_delta = _sample_sphere(C_delta, qx, qy, qz)
-        ocean_age = _sample_sphere(ocean_age, qx, qy, qz)
-        mat_x = _sample_sphere(mat_x, qx, qy, qz)
-        mat_y = _sample_sphere(mat_y, qx, qy, qz)
-        mat_z = _sample_sphere(mat_z, qx, qy, qz)
-        inv_m = np.float32(1.0) / np.sqrt(mat_x * mat_x + mat_y * mat_y + mat_z * mat_z + np.float32(1e-12))
-        mat_x, mat_y, mat_z = mat_x * inv_m, mat_y * inv_m, mat_z * inv_m
-
-        # Evaluate t = 0 crust along advected material coordinates for accurate buoyancy
-        C_mat = _sample_sphere(crust0, mat_x, mat_y, mat_z) + C_delta
-        cont_frac = np.clip((C_mat - np.float32(sea_thresh - 0.15)) / np.float32(0.45), 0.0, 1.0).astype(DTYPE)
-
-        conv_belt = np.maximum(stress, 0.0).astype(DTYPE)
-        div_belt = np.maximum(-stress, 0.0).astype(DTYPE)
-
-        C_delta = (C_delta
+        C_delta = (np.float32(decay) * C_delta
                    + dt_norm * np.float32(COLLISION_THICKEN_RATE) * conv_belt * cont_frac
-                   - dt_norm * np.float32(RIFT_THIN_RATE) * div_belt * (np.float32(0.25) + cont_frac)).astype(DTYPE)
-        C_delta = np.clip(C_delta, np.float32(-0.65), np.float32(0.85)).astype(DTYPE)
+                   - dt_norm * np.float32(0.65) * div_belt * (np.float32(0.20) + cont_frac)).astype(DTYPE)
+        C_delta = np.clip(C_delta, np.float32(-0.75), np.float32(0.85)).astype(DTYPE)
 
-        active_ridge = (div_belt > np.float32(0.12)) & ((C_mat + C_delta) < np.float32(sea_thresh))
+        is_ocean = (C_base_k + C_delta) < np.float32(sea_thresh)
+        active_ridge = (div_belt > np.float32(0.10)) & is_ocean
         ocean_age = np.where(
-            (C_mat + C_delta) < np.float32(sea_thresh),
-            np.where(active_ridge, np.float32(0.0), np.maximum(ocean_age + np.float32(dt_signed), 0.0)),
+            is_ocean,
+            np.where(active_ridge, np.float32(0.0), ocean_age + np.float32(dt)),
             np.float32(0.0)
         ).astype(DTYPE)
+
+    # Smooth ramp near t = 0 so age -> 0 matches t = 0 identically
+    hist_w = np.float32(min(1.0, abs(t_target) / 40.0))
+    C_delta = (hist_w * C_delta).astype(DTYPE)
 
     C_final = _sample_sphere(crust0, mat_x, mat_y, mat_z) + C_delta
     tect_delta = (airy_isostatic_delta(C_delta, C_final, sea_thresh) +
@@ -425,7 +420,6 @@ def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
     return _upsample_lithosphere(
         tect_delta, M, arc_accum, disp,
         H, W, Hc, Wc, reference_stress=reference_stress)
-
 
 def _upsample_lithosphere(tect_delta, M, arc_field, disp_xyz, H, W, Hc, Wc, reference_stress=None):
     rows = (np.arange(H) + 0.5) * Hc / H - 0.5
