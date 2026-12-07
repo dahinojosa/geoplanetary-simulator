@@ -205,6 +205,13 @@ class PlanetConfig:
     geo_epoch_start_myr: Optional[float] = None  # optional fixed start epoch for multi-frame time-lapses
     timelapse_frames: int = 0           # >0: render this many frames stepping through geologic time, plus a GIF
     timelapse_step_myr: float = 50.0    # Myr between time-lapse frames
+    # ── civil time & diurnal weather (see diurnal_weather.py) ──
+    civil_date: Optional[str] = None      # 'MM-DD' or day-of-year '1'..'365'
+    civil_hour: Optional[float] = None    # prime-meridian solar hour (0.0–24.0)
+    diurnal_frames: int = 0               # >0: render N frames across 24h + animated GIF
+    enable_weather: bool = False          # run prognostic shallow-water weather & clouds
+    weather_width: int = 1024             # atmospheric solver width in px (0 = full map width W)
+    weather_spinup_hours: float = 48.0    # simulated hours of spin-up before rendering
     # ── tameable animals (see fauna.py) ──
     gen_fauna: bool = True              # seed domesticable species at biome-suited founding sites
     # ── geopolitical agent-based layer (see geopolitics.py) ──
@@ -1966,7 +1973,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     else:
         progress.skip()
 
-    # ── Geopolitical agent-based layer (optional; lives in geopolitics.py) ──
+# ── Geopolitical agent-based layer (optional; lives in geopolitics.py) ──
     if cfg.enable_geopolitics:
         import types
         import geopolitics
@@ -1980,6 +1987,78 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         progress.skip()
         progress.skip()
         progress.skip()
+
+    # ── Civil-time diurnal cycle & prognostic weather (optional) ─────
+    diurnal_n = cfg.diurnal_frames
+    run_weather = (cfg.enable_weather or cfg.civil_date is not None
+                   or cfg.civil_hour is not None or diurnal_n > 0)
+    diurnal_pngs = []
+
+    if run_weather:
+        import diurnal_weather as dw
+        doy = dw.parse_day_of_year(cfg.civil_date)
+        target_hour = 12.0 if cfg.civil_hour is None else float(cfg.civil_hour)
+
+        atm_w = W if cfg.weather_width <= 0 else min(W, int(cfg.weather_width))
+        solver = dw.DiurnalWeatherSolver(
+            alt_above_sea_norm, land_mask, temperature, precipitation,
+            u, v, max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg, atm_w=atm_w
+        )
+
+        # Phase-aligned spin-up so the clock lands right on target_hour for any spin-up duration
+        spinup_steps = max(1, int(round(max(0.0, float(cfg.weather_spinup_hours)) * 4.0)))
+        cloud_frac = np.zeros((solver.atm_h, solver.atm_w), dtype=np.float32)
+        for step_i in range(spinup_steps):
+            h_sim = (target_hour - (spinup_steps - step_i) * 0.25) % 24.0
+            cloud_frac = solver.step(doy, h_sim, dt=900.0)
+
+        cloud_hi_u8 = np.asarray(
+            Image.fromarray((cloud_frac * 255).astype(np.uint8)).resize((W, H), Image.Resampling.BILINEAR)
+        )
+        cloud_path = f"{output_prefix}_23_clouds.png"
+        Image.fromarray(cloud_hi_u8).save(cloud_path)
+        written.append(cloud_path)
+        del cloud_hi_u8
+
+        if diurnal_n > 0:
+            substeps_per_frame = max(1, int(round(96 / diurnal_n)))
+            for f_idx in range(diurnal_n):
+                h_frame = (target_hour + f_idx * (24.0 / diurnal_n)) % 24.0
+                for s_i in range(substeps_per_frame):
+                    cloud_frac = solver.step(doy, (h_frame + s_i * 0.25) % 24.0, dt=900.0)
+                sat_rgb = dw.render_satellite_frame(
+                    combined, alt_above_sea_norm, doy, h_frame, cloud_frac,
+                    max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg
+                )
+                frame_path = f"{output_prefix}_24_diurnal_{f_idx:02d}.png"
+                Image.fromarray(sat_rgb).save(frame_path)
+                written.append(frame_path)
+                diurnal_pngs.append(frame_path)
+                del sat_rgb
+        else:
+            sat_rgb = dw.render_satellite_frame(
+                combined, alt_above_sea_norm, doy, target_hour, cloud_frac,
+                max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg
+            )
+            sat_path = f"{output_prefix}_24_satellite.png"
+            Image.fromarray(sat_rgb).save(sat_path)
+            written.append(sat_path)
+            del sat_rgb
+
+    # ── Free heavy 32MP physics arrays before reprojection (prevents 8K OOM) ──
+    import gc
+    del (altitude, altitude_pre_erosion, alt_above_sea, alt_above_sea_norm, alt_norm, shade,
+         plate_id, px, py, pz, east_x, east_y, north_x, north_y, north_z,
+         cos_lat, sin_lat, cos_lon, sin_lon, lon_grid, lat_grid, coriolis_f,
+         temperature, T_sea_level_c, precipitation, insolation, absorbed_forcing,
+         u, v, current_u, current_v, psi, hemisphere_sign, base_u, base_v,
+         coast_w, albedo_base, eq_weight, trade_u, trade_v, outside_eq,
+         wind_noise, wind_noise_v, slope_dir_e, slope_dir_n,
+         erosion_amount, erosion_delta, volcanic_field, stress_smooth,
+         accum_2d, accum, target_2d, target, alt_flat, land_flat, precip_flat, flat_ids,
+         coast_prox, river_mask, lake_mask, land_mask, ocean_mask,
+         biome_img, combined, hydro_img, volcanic_display, depth, river_strength, blend)
+    gc.collect()
 
     # ── Projection args (shared by all projection calls) ─────────────
     proj_kwargs: Dict[str, Any] = {}
@@ -2060,6 +2139,20 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     else:
         progress.skip()
 
+    if diurnal_pngs:
+        gif_frames = []
+        for fp in diurnal_pngs:
+            im = Image.open(fp)
+            scale = min(1.0, 1200.0 / max(im.width, im.height))
+            if scale < 1.0:
+                im = im.resize((int(im.width * scale), int(im.height * scale)), Image.Resampling.LANCZOS)
+            gif_frames.append(im.quantize(colors=256, method=Image.Quantize.MEDIANCUT))
+        gif_path = f"{output_prefix}_diurnal.gif"
+        gif_frames[0].save(
+            gif_path, save_all=True, append_images=gif_frames[1:],
+            duration=120, loop=0, optimize=True
+        )
+        written.append(gif_path)
     progress.finish()
     return {
         "seed": seed,
@@ -2821,6 +2914,18 @@ def build_argparser() -> argparse.ArgumentParser:
                         "plus an animated GIF.")
     p.add_argument("--age-step", type=float, default=None, metavar="MYR",
                    help="Myr between --timelapse frames (default 50; negative runs backwards).")
+    p.add_argument("--date", default=None, metavar="MM-DD|DOY",
+                   help="Calendar date ('06-21') or day of year (1–365) for civil-time rendering.")
+    p.add_argument("--hour", type=float, default=None, metavar="H",
+                   help="Prime-meridian civil solar hour (0.0–24.0, default 12.0) for diurnal/weather snapshot.")
+    p.add_argument("--diurnal-timelapse", type=int, default=None, metavar="N",
+                   help="Render N frames across a 24-hour day (plus an animated GIF) with live clouds & day/night.")
+    p.add_argument("--weather", action="store_true",
+                   help="Run prognostic shallow-water weather & cloud model and emit satellite/cloud renders.")
+    p.add_argument("--weather-width", type=int, default=None, metavar="PX",
+                   help="Atmospheric weather grid width in pixels (default 1024; 0 = full map width W).")
+    p.add_argument("--weather-spinup", type=float, default=None, metavar="HOURS",
+                   help="Simulated hours of weather/cyclone spin-up before rendering (default 48).")
     p.add_argument("--no-fauna", action="store_true",
                    help="Skip the tameable-animal resource layer.")
     p.add_argument("--list-projections", action="store_true",
@@ -2859,6 +2964,12 @@ def cfg_from_args(args) -> PlanetConfig:
     if args.no_polished:  cfg.gen_polished = False
     if args.no_resources: cfg.gen_resources = False
     if args.quiet: cfg.show_progress = False
+    if args.date is not None:              cfg.civil_date = args.date
+    if args.hour is not None:              cfg.civil_hour = args.hour
+    if args.diurnal_timelapse is not None: cfg.diurnal_frames = args.diurnal_timelapse
+    if args.weather:                       cfg.enable_weather = True
+    if args.weather_width is not None:     cfg.weather_width = args.weather_width
+    if args.weather_spinup is not None:    cfg.weather_spinup_hours = args.weather_spinup
 
     if args.projection is not None: cfg.projection = args.projection
     if args.graticule  is not None: cfg.graticule_deg = args.graticule
