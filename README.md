@@ -1,34 +1,38 @@
 # Geoplanetary Simulator
 
-A procedural planet generator with plate tectonics, coupled atmosphere/ocean climate simulation, hydrology, biomes, mineral deposits, tameable fauna, geologic deep-time drift, and an agent-based geopolitical history simulator.
+A procedural planet generator featuring plate tectonics, coupled atmosphere/ocean climate modeling, prognostic diurnal weather and cloud dynamics, hydrology, biomes, mineral deposits, tameable fauna, geologic deep-time drift, and an agent-based geopolitical history simulator.
 
-Includes both an **interactive Terminal User Interface (TUI)** and a **scriptable Command-Line Interface (CLI)**, along with support for 8 map projections, graticule overlays, 3D `.glb` mesh export, and automated regression tests.
+Includes both an **interactive Terminal User Interface (TUI)** and a **scriptable Command-Line Interface (CLI)**, along with support for 8 map projections, graticule overlays, 3D `.glb` mesh export, multi-frame geologic/diurnal time-lapse GIFs, and automated regression tests.
 
 ---
 
 ## Features
 
-* **Tectonics & Terrain:** Domain-warped lithospheric plates with Euler-pole rotation, convergent mountain belts, divergent rifts, subduction-polarity arc volcanism on overriding plates, hotspot island chains, Airy isostatic crustal compensation, Parsons–Sclater seafloor thermal cooling, full-resolution 3D simplex fBm noise, and thermal + hydraulic erosion.
+* **Tectonics & Terrain (`world-gen-2.py`, `geotime.py`):** Domain-warped lithospheric plates with Euler-pole rotation, convergent mountain belts, divergent rifts, subduction-polarity arc volcanism on overriding plates, hotspot island chains, Airy isostatic crustal compensation, Parsons–Sclater seafloor thermal cooling, full-resolution 3D simplex fBm noise, and thermal + hydraulic erosion.
 * **Geologic Deep Time (`geotime.py`):** View any seed at past or future ages (in millions of years). Continents drift on smooth Lagrangian material coordinates—thickening isostatically during collisions, rifting apart into new ocean basins, and aging oceanic lithosphere as mountain belts form, advect, and erode over time. Supports multi-frame animated `.gif` time-lapses.
-* **Coupled Climate Solver:** Iterative Budyko–Sellers energy-balance temperature model coupled with geostrophic/ageostrophic winds, Ekman transport, and a sparse-LU Stommel ocean gyre solver (producing western-intensified boundary currents).
-* **Hydrology & Biomes:** Spherical steepest-descent flow routing across poles, endorheic lake filling, orographic rain shadows, and Whittaker biome classification.
-* **Resources & Tameable Fauna (`fauna.py`):** Generates deposit maps for 7 minerals (Gold, Silver, Platinum, Iron, Coal, Oil/Gas, Bauxite) and seeds 12 domesticable animal species (Horses, Cattle, Camels, Elephants, etc.) in biome-appropriate founding centers using an independent RNG stream.
-* **Agent-Based Geopolitics (`geopolitics.py`):** Partitions landmasses into Lloyd-relaxed provinces and simulates polities over centuries—covering tax/draft/ration/propaganda policies, tech trees, gravity-model resource trade, alliances, wars, cultural diffusion, plagues, famines, and secessions.
-* **Projections & 3D Export:** Reprojects outputs into Equirectangular, Mercator, Mollweide, Robinson, Lambert, Gall–Peters, Equal Earth, or Orthographic views, or exports a terrain-displaced 3D sphere in `.glb` format.
+* **Coupled Climate Solver (`world-gen-2.py`):** Iterative Budyko–Sellers energy-balance temperature model coupled with geostrophic/ageostrophic winds, Ekman transport, and a sparse-LU Stommel ocean gyre solver (producing western-intensified boundary currents).
+* **Civil-Time Diurnal Cycle & Prognostic Weather (`diurnal_weather.py`):** Split-explicit shallow-water gravity-inertia solver coupled with semi-Lagrangian advection, Lagrangian cloud-cell tracers, orographic/convective uplift, latent heat release, and a two-way radiative energy-balance model. Renders day/night terminators, directional terrain hillshading, cloud drop shadows, and 24-hour animated diurnal `.gif` loops.
+* **Hydrology & Biomes (`world-gen-2.py`):** Spherical steepest-descent flow routing across poles, endorheic lake filling, orographic rain shadows, and Whittaker biome classification.
+* **Resources & Tameable Fauna (`world-gen-2.py`, `fauna.py`):** Generates deposit maps for 7 minerals (Gold, Silver, Platinum, Iron, Coal, Oil/Gas, Bauxite) and seeds 12 domesticable animal species (Horses, Cattle, Sheep & Goats, Pigs, Camels, Reindeer, Llamas & Alpacas, Yaks, Water Buffalo, Elephants, Donkeys, Fowl) in biome-appropriate founding centers using an independent RNG stream.
+* **Agent-Based Geopolitics (`geopolitics.py`):** Partitions landmasses into Lloyd-relaxed provinces and simulates polities over centuries—covering tax/draft/subsidy/ration/propaganda policies, tech trees, gravity-model resource trade, alliances, wars, cultural diffusion, plagues, famines, exceptional historical figures, and secessions.
+* **Projections & 3D Export (`world-gen-2.py`):** Reprojects outputs into Equirectangular, Mercator, Mollweide, Robinson, Lambert, Gall–Peters, Equal Earth, or Orthographic views, or exports a terrain-displaced 3D sphere in `.glb` format.
 
 ---
 
 ## Repository Structure
 
 ```text
-├── world-gen-2.py      # Main entrypoint (TUI, CLI, terrain, climate, rendering, GLB export)
-├── wg_common.py        # Shared spherical grid helpers, cross-pole padding, and image utilities
-├── geotime.py          # Domain-warped plates, Airy isostasy, seafloor cooling, and deep-time evolution
-├── fauna.py            # Biome classification and domesticable animal placement/rendering
-├── geopolitics.py      # Province partitioning and agent-based historical simulation
-├── test_world_gen.py   # Regression test suite (determinism, conservation, physics invariants)
-├── requirements.txt    # Python dependencies
-└── README.md           # This file
+├── world-gen-2.py              # Main entrypoint (TUI, CLI, terrain, climate, rendering, GLB export)
+├── wg_common.py                # Shared spherical grid helpers, cross-pole padding, and image utilities
+├── geotime.py                  # Domain-warped plates, Airy isostasy, seafloor cooling, and deep-time evolution
+├── diurnal_weather.py          # Split-explicit shallow-water weather solver & satellite day/night renderer
+├── fauna.py                    # Biome classification and domesticable animal placement/rendering
+├── geopolitics.py              # Province partitioning and agent-based historical simulation
+├── test_world_gen.py           # Regression test suite (determinism, physics invariants)
+├── geoplanetary-simulator.spec # PyInstaller build specification
+├── requirements.txt            # Python dependencies
+├── LICENSE                     # MIT License
+└── README.md                   # This file
 ```
 
 ---
@@ -56,7 +60,7 @@ Includes both an **interactive Terminal User Interface (TUI)** and a **scriptabl
    ```bash
    pip install -r requirements.txt
    ```
-   *(Note: `trimesh` is only strictly required if you use `--glb` 3D mesh export, and `pytest` is only needed for running the test suite.)*
+   *(Note: `trimesh` is only strictly required if you use `--glb` 3D mesh export, and `pytest` is only needed for running the test suite with pytest.)*
 
 ---
 
@@ -91,6 +95,12 @@ python3 world-gen-2.py --seed 42 --age -120 --yes
 # Render an 8-frame geologic time-lapse GIF stepping 50 Myr per frame
 python3 world-gen-2.py --seed 42 --timelapse 8 --age -150 --age-step 50 --yes
 
+# Prognostic weather & satellite snapshot at June 21, 15:00 UTC (with 48h spin-up)
+python3 world-gen-2.py --seed 42 --weather --date 06-21 --hour 15.0 --weather-spinup 48 --yes
+
+# Render a 12-frame 24-hour diurnal cycle GIF with live clouds and day/night terminator
+python3 world-gen-2.py --seed 42 --diurnal-timelapse 12 --date 172 --yes
+
 # Run the geopolitical agent-based history simulation for 1,200 years
 python3 world-gen-2.py --seed 42 --geopolitics --polities 18 --provinces 250 --history-years 1200 --yes
 ```
@@ -100,13 +110,15 @@ python3 world-gen-2.py --seed 42 --geopolitics --polities 18 --provinces 250 --h
 * `--list-projections` — Show all supported map projections and aspect ratios.
 * `--write-default-config > config.json` — Export the default `PlanetConfig` to a JSON file.
 * `--config config.json --yes` — Run using a saved JSON configuration.
+* `--no-fauna` — Skip the tameable-animal resource layer.
+* `--no-resources` — Skip mineral resource generation.
 
 ### 3. Running Tests
-Verify physical invariants, seed determinism, turn-length invariance, and currency conservation:
+Verify physical invariants, seed determinism, and deep-time evolution:
 ```bash
+python3 -m unittest test_world_gen.py
+# Or using pytest:
 pytest test_world_gen.py
-# Or without pytest:
-python3 test_world_gen.py
 ```
 
 ---
@@ -135,6 +147,9 @@ All generated files are prefixed with `planet` by default (override with `--pref
 | `{prefix}_14_polished_map.png` | Presentation map with biome legend and scale bar |
 | `{prefix}_15..21_*.png` | Individual mineral deposit probability maps |
 | `{prefix}_22_resources.png` | Combined mineral resource overlay with legend |
+| `{prefix}_23_clouds.png` | Prognostic cloud fraction map (`--weather` / `--diurnal-timelapse`) |
+| `{prefix}_24_satellite.png` | Single civil-time satellite render (`--weather` / `--date` / `--hour`) |
+| `{prefix}_24_diurnal_XX.png` | Diurnal cycle frames + `{prefix}_diurnal.gif` (`--diurnal-timelapse`) |
 | `{prefix}_23_political.png` | Final polity borders & occupied territories (`--geopolitics`) |
 | `{prefix}_24_cultures.png` | Blended cultural distribution map (`--geopolitics`) |
 | `{prefix}_25_population.png` | Log-scaled population density (`--geopolitics`) |
@@ -142,7 +157,7 @@ All generated files are prefixed with `planet` by default (override with `--pref
 | `{prefix}_history.txt / .json` | Chronological event log, war records, and polity stats (`--geopolitics`) |
 | `{prefix}.glb` | Textured, elevation-displaced 3D sphere mesh (`--glb`) |
 | `{prefix}_latlon.npz` | NumPy archive of `lon`, `lat`, and `valid` masks (`--output-latlon`) |
-| `{prefix}_timelapse.gif` | Animated biome evolution GIF (`--timelapse`) |
+| `{prefix}_timelapse.gif` | Animated geologic biome evolution GIF (`--timelapse`) |
 
 ---
 
@@ -150,11 +165,11 @@ All generated files are prefixed with `planet` by default (override with `--pref
 
 The codebase is modularized so you can tune physics parameters, add species/resources, or expand historical mechanics without rewriting the core pipeline:
 
-### 1. Tuning Physics, Climate, and Terrain Constants
-In `world-gen-2.py`, look under the **`TUNING CONSTANTS`** section:
-* **Tectonics & Erosion:** Adjust `MOUNTAIN_WEIGHT`, `RIFT_WEIGHT`, `NUM_HOTSPOTS`, `THERMAL_EROSION_ITERATIONS`, or `HYDRAULIC_EROSION_STRENGTH` to create sharper alpine ranges or flatter eroded continents.
-* **Climate & Atmosphere:** Modify `SOLAR_CONSTANT`, `OCEAN_ALBEDO`, `ICE_ALBEDO`, `LAPSE_RATE_C_PER_KM`, or `CLIMATE_DIFFUSIVITY` to simulate snowball worlds, hothouse planets, or tidally thick atmospheres.
-* **Biomes:** Edit the temperature (`T`) and precipitation (`P`) thresholds and RGB tuples in the `# ── Biomes ──` stage of `generate_planet()` (and mirror any threshold changes in `fauna.py:classify_biomes()`).
+### 1. Tuning Physics, Climate, and Weather Constants
+* **Tectonics & Erosion (`world-gen-2.py`):** Under **`TUNING CONSTANTS`**, adjust `MOUNTAIN_WEIGHT`, `RIFT_WEIGHT`, `NUM_HOTSPOTS`, `THERMAL_EROSION_ITERATIONS`, or `HYDRAULIC_EROSION_STRENGTH` to create sharper alpine ranges or flatter eroded continents.
+* **Climate & Atmosphere (`world-gen-2.py`):** Modify `SOLAR_CONSTANT`, `OCEAN_ALBEDO`, `ICE_ALBEDO`, `LAPSE_RATE_C_PER_KM`, or `CLIMATE_DIFFUSIVITY` to simulate snowball worlds, hothouse planets, or tidally thick atmospheres.
+* **Diurnal Weather (`diurnal_weather.py`):** Tune boundary-layer friction timescales (`TAU_DRAG_LAND_H`, `TAU_DRAG_OCEAN_H`), cloud condensate rainout lifetimes (`TAU_CLOUD_RAINOUT_H`), convective turnover (`TAU_EDDY_TURNOVER_H`), or diurnal thermal inertia (`C_LAND_DIURNAL`, `C_OCEAN_DIURNAL`).
+* **Biomes (`world-gen-2.py` & `fauna.py`):** Edit the temperature (`T`) and precipitation (`P`) thresholds and RGB tuples in the `# ── Biomes ──` stage of `generate_planet()` and mirror any threshold changes in `fauna.py:classify_biomes()`.
 * **Lithosphere & Deep Time (`geotime.py`):** Adjust crustal and mantle densities (`RHO_MANTLE`, `RHO_CONT`, `RHO_OCEAN`), seafloor thermal cooling (`OCEAN_THERMAL_PLATE_AGE_MYR`, `RIDGE_CREST_UPLIFT`), or suture warping (`PLATE_WARP_FREQ`, `PLATE_WARP_AMP`).
 
 ### 2. Adding or Editing Tameable Animals (`fauna.py`)
