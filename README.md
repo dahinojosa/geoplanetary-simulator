@@ -187,3 +187,5 @@ The codebase is modularized so you can tune physics parameters, add species/reso
 
 ### 5. Adding Map Projections (`world-gen-2.py`)
 * Implement an inverse projection function `_grid_myproj(W, H, **kwargs) -> (lon_g, lat_g, valid)` returning coordinates in radians and a boolean validity mask, then register it in the `PROJECTIONS` dictionary with its target `aspect` ratio and description. It will automatically become available in both the CLI (`--projection`) and TUI.
+
+# AI-assistance disclosure. This project was built with substantial AI assistance (used for code generation, refactoring, and debugging). I designed the architecture, specified the physics and numerical methods, chose the scope, and was responsible for integration, testing, validation, and all debugging. AI wrote a large fraction of the code; I specified what it should do and verified that it did.
