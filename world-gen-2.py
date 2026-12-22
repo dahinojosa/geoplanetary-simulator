@@ -159,22 +159,22 @@ PRESETS: Dict[str, Dict[str, Any]] = {
                "description": "Under a second — great for iteration"},
     "small":  {"W": 1000, "H":  500, "num_plates": 10,
                "description": "Rough draft quality"},
-    "medium": {"W": 1400, "H":  700, "num_plates": 12,
+    "medium": {"W": 1500, "H":  750, "num_plates": 12,
                "description": "Default — balanced quality/speed"},
-    "large":  {"W": 2000, "H": 1000, "num_plates": 14,
+    "large":  {"W": 2000, "H": 1000, "num_plates": 12,
                "description": "Detailed — a few seconds"},
-    "huge":   {"W": 2800, "H": 1400, "num_plates": 16,
+    "huge":   {"W": 4000, "H": 2000, "num_plates": 12,
                "description": "High quality — more memory"},
-    "epic":   {"W": 3840, "H": 1920, "num_plates": 20,
-               "description": "Print-worthy — lots of RAM/time"},
+    "epic":   {"W": 8000, "H": 4000, "num_plates": 12,
+               "description": "Print-worthy — lots of RAM/time (~15 GB RAM)"},
 }
 
 
 @dataclass
 class PlanetConfig:
     """All user-facing parameters. Everything else is a tuning constant."""
-    W: int = 1400
-    H: int = 700
+    W: int = 1500
+    H: int = 750
     seed: Optional[int] = None          # None → random
     num_plates: int = 12
     tilt_deg: float = 23.0
@@ -220,6 +220,8 @@ class PlanetConfig:
     geo_num_polities: int = 16
     geo_sim_years: int = 900
     geo_years_per_turn: int = 15
+    # ── developer / experimental modules ──
+    dev_mode: bool = False
 
     def resolved_seed(self) -> int:
         return random.randint(0, 2**32 - 1) if self.seed is None else int(self.seed)

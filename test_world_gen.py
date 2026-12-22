@@ -158,7 +158,7 @@ class TestGeophysics(unittest.TestCase):
         zero_uplift = float(res_zero["tectonic_delta"][suture_zone].mean())
         future_uplift = float(res_future["tectonic_delta"][suture_zone].mean())
         self.assertGreater(future_uplift, 0.05)
-        self.assertGreater(future_uplift, zero_uplift)
+        self.assertGreater(future_uplift, zero_uplift)  
 
         # Lagrangian displacement field stays smooth across a 96-deg head-on collision
         dx = res_future["mat_disp"][0]
