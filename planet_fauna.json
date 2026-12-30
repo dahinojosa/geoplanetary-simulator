@@ -1,0 +1,165 @@
+{
+ "seed": 2712603838,
+ "centers": [
+  {
+   "species": "Horses",
+   "row": 194,
+   "col": 799,
+   "lat": 78.33,
+   "lon": -132.06,
+   "biome": "Cold steppe/desert",
+   "radius_deg": 6.3,
+   "pixels": 4073
+  },
+  {
+   "species": "Horses",
+   "row": 2300,
+   "col": 418,
+   "lat": -48.03,
+   "lon": -154.92,
+   "biome": "Grassland",
+   "radius_deg": 6.3,
+   "pixels": 12714
+  },
+  {
+   "species": "Cattle",
+   "row": 640,
+   "col": 2084,
+   "lat": 51.57,
+   "lon": -54.96,
+   "biome": "Grassland",
+   "radius_deg": 4.6,
+   "pixels": 9109
+  },
+  {
+   "species": "Cattle",
+   "row": 746,
+   "col": 4547,
+   "lat": 45.21,
+   "lon": 92.82,
+   "biome": "Grassland",
+   "radius_deg": 4.6,
+   "pixels": 10650
+  },
+  {
+   "species": "Sheep & Goats",
+   "row": 858,
+   "col": 2729,
+   "lat": 38.49,
+   "lon": -16.26,
+   "biome": "Temperate desert",
+   "radius_deg": 4.6,
+   "pixels": 9326
+  },
+  {
+   "species": "Sheep & Goats",
+   "row": 2620,
+   "col": 2316,
+   "lat": -67.23,
+   "lon": -41.04,
+   "biome": "Cold steppe/desert",
+   "radius_deg": 4.6,
+   "pixels": 9760
+  },
+  {
+   "species": "Pigs",
+   "row": 2334,
+   "col": 481,
+   "lat": -50.07,
+   "lon": -151.14,
+   "biome": "Temperate forest",
+   "radius_deg": 4.0,
+   "pixels": 3513
+  },
+  {
+   "species": "Pigs",
+   "row": 2377,
+   "col": 3056,
+   "lat": -52.65,
+   "lon": 3.36,
+   "biome": "Temperate forest",
+   "radius_deg": 4.0,
+   "pixels": 4258
+  },
+  {
+   "species": "Camels",
+   "row": 2548,
+   "col": 2834,
+   "lat": -62.91,
+   "lon": -9.96,
+   "biome": "Cold steppe/desert",
+   "radius_deg": 5.7,
+   "pixels": 15341
+  },
+  {
+   "species": "Reindeer",
+   "row": 161,
+   "col": 4174,
+   "lat": 80.31,
+   "lon": 70.44,
+   "biome": "Tundra",
+   "radius_deg": 5.7,
+   "pixels": 124303
+  },
+  {
+   "species": "Llamas & Alpacas",
+   "row": 621,
+   "col": 2307,
+   "lat": 52.71,
+   "lon": -41.58,
+   "biome": "Cold steppe/desert",
+   "radius_deg": 4.6,
+   "pixels": 6162
+  },
+  {
+   "species": "Yaks",
+   "row": 997,
+   "col": 1377,
+   "lat": 30.15,
+   "lon": -97.38,
+   "biome": "Cold steppe/desert",
+   "radius_deg": 4.6,
+   "pixels": 6792
+  },
+  {
+   "species": "Water Buffalo",
+   "row": 1285,
+   "col": 5871,
+   "lat": 12.87,
+   "lon": 172.26,
+   "biome": "Tropical grassland",
+   "radius_deg": 4.0,
+   "pixels": 5271
+  },
+  {
+   "species": "Elephants",
+   "row": 1558,
+   "col": 5857,
+   "lat": -3.51,
+   "lon": 171.42,
+   "biome": "Savanna",
+   "radius_deg": 5.2,
+   "pixels": 8042
+  },
+  {
+   "species": "Donkeys",
+   "row": 812,
+   "col": 2328,
+   "lat": 41.25,
+   "lon": -40.32,
+   "biome": "Temperate desert",
+   "radius_deg": 5.2,
+   "pixels": 26755
+  },
+  {
+   "species": "Fowl",
+   "row": 1517,
+   "col": 572,
+   "lat": -1.05,
+   "lon": -145.68,
+   "biome": "Savanna",
+   "radius_deg": 3.4,
+   "pixels": 3583
+  }
+ ]
+}

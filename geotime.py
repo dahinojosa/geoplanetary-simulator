@@ -215,12 +215,6 @@ def boundary_kinematics(plate_id, vel_x, vel_y, vel_z,
         stress_smooth = box_blur(stress_smooth, blur_radius)
         arc_smooth = box_blur(arc_smooth, blur_radius)
 
-    stress_smooth = stress
-    arc_smooth = arc_raw
-    for _ in range(blur_passes):
-        stress_smooth = box_blur(stress_smooth, blur_radius)
-        arc_smooth = box_blur(arc_smooth, blur_radius)
-
     if crust_buoyancy is not None:
         ref_buoy = box_blur(crust_buoyancy, max(2, blur_radius * 2))
         overriding_mask = np.clip(
@@ -266,6 +260,7 @@ def airy_isostatic_delta(crust_delta, crust_buoyancy, sea_thresh):
                      np.float32(1.0),
                      np.float32(ISOSTASY_SUBMARINE / ISOSTASY_SUBAERIAL))
     return (crust_delta * ratio).astype(DTYPE)
+
 
 def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
                        continent_fbm_fn, warp_fbm_fn, blur_radius, blur_passes,
@@ -316,16 +311,17 @@ def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
         ocean_age0 = (np.float32(OCEAN_THERMAL_PLATE_AGE_MYR) *
                       (np.float32(1.0) - np.clip(ridge_prox * np.float32(2.2), 0.0, 1.0))).astype(DTYPE)
         tect0 = thermal_subsidence_relief(ocean_age0, crust0, sea_thresh)
+        tect0 = box_blur(tect0, max(2, rb))
         return _upsample_lithosphere(
             tect0, stress0, arc0, None,
             H, W, Hc, Wc, reference_stress=reference_stress)
 
     poles_f = np.asarray(poles, dtype=DTYPE)
-    suture_r = max(2, Wc // 72)
+    suture_r = max(6, Wc // 32)
 
-    # 1. Exact rigid SO(3) mapping from t_target back to t = 0 per plate, with a
-    #    single narrow (~2.5 deg) suture feather pass so cratons never stretch
-    #    into fluid filaments regardless of how many hundreds of Myr elapse.
+    # 1. Exact rigid SO(3) mapping from t_target back to t = 0 per plate, smoothed
+    #    globally with a wide box blur so divergent/shear boundaries never fold or
+    #    tear into sharp ocean wedges across continental crust.
     seeds_t = seeds_at(seeds0, poles, speeds, t_target)
     pid_t = assign_plates(px, py, pz, seeds_t, warp_xyz=warp_c)
     ang_t = plate_angles(speeds, t_target).astype(DTYPE)
@@ -334,17 +330,12 @@ def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
         px, py, pz, pole_t[..., 0], pole_t[..., 1], pole_t[..., 2], -ang_t[pid_t])
     dx, dy, dz = rx - px, ry - py, rz - pz
 
-    is_suture_t = (
-        (np.roll(pid_t, -1, axis=1) != pid_t) |
-        (np.roll(pid_t,  1, axis=1) != pid_t) |
-        (shift_north(pid_t) != pid_t) |
-        (shift_south(pid_t) != pid_t)
-    ).astype(DTYPE)
-    suture_w = np.clip(box_blur(is_suture_t, suture_r) * np.float32(2.2), 0.0, 1.0).astype(DTYPE)
-    inv_w = np.float32(1.0) - suture_w
-    mat_x = px + inv_w * dx + suture_w * box_blur(dx, suture_r)
-    mat_y = py + inv_w * dy + suture_w * box_blur(dy, suture_r)
-    mat_z = pz + inv_w * dz + suture_w * box_blur(dz, suture_r)
+    dx_s = box_blur(dx, suture_r)
+    dy_s = box_blur(dy, suture_r)
+    dz_s = box_blur(dz, suture_r)
+    mat_x = px + dx_s
+    mat_y = py + dy_s
+    mat_z = pz + dz_s
     inv_m = np.float32(1.0) / np.sqrt(mat_x * mat_x + mat_y * mat_y + mat_z * mat_z + np.float32(1e-12))
     mat_x, mat_y, mat_z = (mat_x * inv_m).astype(DTYPE), (mat_y * inv_m).astype(DTYPE), (mat_z * inv_m).astype(DTYPE)
 
@@ -411,15 +402,18 @@ def evolve_lithosphere(seeds0, poles, speeds, plate_base, age_myr, H, W,
     # Smooth ramp near t = 0 so age -> 0 matches t = 0 identically
     hist_w = np.float32(min(1.0, abs(t_target) / 40.0))
     C_delta = (hist_w * C_delta).astype(DTYPE)
+    C_delta = box_blur(C_delta, max(2, rb))
 
     C_final = _sample_sphere(crust0, mat_x, mat_y, mat_z) + C_delta
     tect_delta = (airy_isostatic_delta(C_delta, C_final, sea_thresh) +
                   thermal_subsidence_relief(ocean_age, C_final, sea_thresh)).astype(DTYPE)
+    tect_delta = box_blur(tect_delta, max(2, rb))
 
     disp = (mat_x - px, mat_y - py, mat_z - pz)
     return _upsample_lithosphere(
         tect_delta, M, arc_accum, disp,
         H, W, Hc, Wc, reference_stress=reference_stress)
+
 
 def _upsample_lithosphere(tect_delta, M, arc_field, disp_xyz, H, W, Hc, Wc, reference_stress=None):
     rows = (np.arange(H) + 0.5) * Hc / H - 0.5

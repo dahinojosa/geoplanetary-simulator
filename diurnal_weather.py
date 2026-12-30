@@ -16,6 +16,7 @@ TAU_THERMAL_RELAX_H = 36.0   # geopotential-to-thermal-equilibrium relaxation (h
 TAU_CLOUD_RAINOUT_H = 5.0    # cloud condensate precipitation e-folding lifetime (hours)
 TAU_EDDY_TURNOVER_H = 18.0   # convective cell tracer turnover timescale (hours)
 
+
 def parse_day_of_year(date_str) -> float:
     """Accepts day-of-year ('172') or calendar 'MM-DD' ('06-21')."""
     if date_str is None:
@@ -120,7 +121,8 @@ def _value_noise_3d(x, y, z, seed=0):
     s = int(seed)
 
     def h(dx, dy, dz):
-        n = ((ix + dx) * 374761393 + (iy + dy) * 668265263 + (iz + dz) * 2147483647 + s * 1274126177) & 0x7FFFFFFF
+        # 1597334677 replaces 2147483647 (which equals -1 mod 2^31 under & 0x7FFFFFFF).
+        n = ((ix + dx) * 374761393 + (iy + dy) * 668265263 + (iz + dz) * 1597334677 + s * 1274126177) & 0x7FFFFFFF
         n = ((n ^ (n >> 13)) * 1274126177) & 0x7FFFFFFF
         n = (n ^ (n >> 16)) & 0x7FFFFFFF
         return n.astype(np.float32) * (1.0 / 2147483647.0)
@@ -262,18 +264,19 @@ class DiurnalWeatherSolver:
         if gw_substeps is None:
             gw_substeps = max(5, int(np.ceil(5.0 * (self.atm_w / 1024.0))))
 
-        # 1. Semi-Lagrangian self-advection + Lagrangian cloud-cell tracer evolution
-        self.u = _advect_semi_lagrangian(self.u, self.u, self.v, dt, self.cos_lat, self.dlon, self.dlat)
-        self.v = _advect_semi_lagrangian(self.v, self.u, self.v, dt, self.cos_lat, self.dlon, self.dlat)
-        self.eta = _advect_semi_lagrangian(self.eta, self.u, self.v, dt, self.cos_lat, self.dlon, self.dlat)
-        self.q = _advect_semi_lagrangian(self.q, self.u, self.v, dt, self.cos_lat, self.dlon, self.dlat)
-        self.c = _advect_semi_lagrangian(self.c, self.u * 1.1, self.v * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
+        # 1. Simultaneous semi-Lagrangian advection using pre-step velocity (u0, v0)
+        u0, v0 = self.u, self.v
+        self.u = _advect_semi_lagrangian(u0, u0, v0, dt, self.cos_lat, self.dlon, self.dlat)
+        self.v = _advect_semi_lagrangian(v0, u0, v0, dt, self.cos_lat, self.dlon, self.dlat)
+        self.eta = _advect_semi_lagrangian(self.eta, u0, v0, dt, self.cos_lat, self.dlon, self.dlat)
+        self.q = _advect_semi_lagrangian(self.q, u0, v0, dt, self.cos_lat, self.dlon, self.dlat)
+        self.c = _advect_semi_lagrangian(self.c, u0 * 1.1, v0 * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
 
         # Advect unit-sphere noise tracers with convective turnover relaxation
         relax_t = np.float32(dt / (TAU_EDDY_TURNOVER_H * SECONDS_PER_HOUR))
-        self.tx = _advect_semi_lagrangian(self.tx, self.u * 1.1, self.v * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
-        self.ty = _advect_semi_lagrangian(self.ty, self.u * 1.1, self.v * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
-        self.tz = _advect_semi_lagrangian(self.tz, self.u * 1.1, self.v * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
+        self.tx = _advect_semi_lagrangian(self.tx, u0 * 1.1, v0 * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
+        self.ty = _advect_semi_lagrangian(self.ty, u0 * 1.1, v0 * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
+        self.tz = _advect_semi_lagrangian(self.tz, u0 * 1.1, v0 * 1.1, dt, self.cos_lat, self.dlon, self.dlat)
         self.tx += relax_t * (self.px - self.tx)
         self.ty += relax_t * (self.py - self.ty)
         self.tz += relax_t * (self.pz - self.tz)
@@ -365,19 +368,27 @@ def render_satellite_frame(base_rgb_u8, alt_above_sea_norm, day_of_year, hour_ut
         dtype=np.float32,
     ) / 255.0
 
-    lon_1d = np.linspace(-np.pi, np.pi, W, dtype=np.float32)
+    # Cell-centered longitude grid matching equirectangular inputs without duplicating seam.
+    lon_1d = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=np.float32)
+    col_idx = np.arange(W, dtype=np.int32)[None, :]
     dx = 2.0 * np.pi * R_PLANET / W
     dy = np.pi * R_PLANET / H
+    elev_scale = np.float32(max_elev_km * 1000.0)
 
     for r0 in range(0, H, chunk_rows):
         r1 = min(r0 + chunk_rows, H)
-        lat_1d = np.linspace(np.pi / 2 - np.pi * r0 / H, np.pi / 2 - np.pi * r1 / H, r1 - r0, dtype=np.float32)
+        lat_1d = (np.pi / 2.0 - (np.arange(r0, r1, dtype=np.float32) + 0.5) * (np.pi / H)).astype(np.float32)
         lon, lat = np.meshgrid(lon_1d, lat_1d)
         mu, elev, se, sn = solar_geometry(lat, lon, day_of_year, hour_utc, axial_tilt_deg)
 
-        z_chunk = np.maximum(0.0, alt_above_sea_norm[r0:r1]) * (max_elev_km * 1000.0)
+        # Halo rows prevent horizontal hillshade seams at chunk boundaries.
+        z_chunk = np.maximum(0.0, alt_above_sea_norm[r0:r1]) * elev_scale
+        z_north = np.maximum(0.0, alt_above_sea_norm[r0 - 1:r0]) * elev_scale if r0 > 0 else z_chunk[:1]
+        z_south = np.maximum(0.0, alt_above_sea_norm[r1:r1 + 1]) * elev_scale if r1 < H else z_chunk[-1:]
+        z_ext = np.vstack([z_north, z_chunk, z_south])
+
         dz_dx = (np.roll(z_chunk, -1, axis=1) - np.roll(z_chunk, 1, axis=1)) / (2.0 * dx * np.maximum(np.cos(lat), 0.1))
-        dz_dy = -(np.vstack([z_chunk[1:], z_chunk[-1:]]) - np.vstack([z_chunk[:1], z_chunk[:-1]])) / (2.0 * dy)
+        dz_dy = -(z_ext[2:] - z_ext[:-2]) / (2.0 * dy)
         slope_dot = np.clip(1.0 + 3.5 * (dz_dx * se + dz_dy * sn), 0.45, 1.45)
 
         twilight = np.clip((elev + np.radians(14.0)) / np.radians(18.0), 0.0, 1.0)
@@ -389,8 +400,9 @@ def render_satellite_frame(base_rgb_u8, alt_above_sea_norm, day_of_year, hour_ut
         rgb[..., 1] += 18.0 * terminator[..., 0] * twilight
 
         cf = cloud_hi[r0:r1]
-        shift_x = int(round(-6.0 * np.mean(se)))
-        cf_shadow = np.roll(cf, shift_x, axis=1)
+        # Per-pixel shadow lookup directed toward local sun azimuth (east sun -> shadow west).
+        src_col = (col_idx + np.round(6.0 * se).astype(np.int32)) % W
+        cf_shadow = np.take_along_axis(cf, src_col, axis=1)
         rgb *= (1.0 - 0.55 * cf_shadow * np.clip(mu * 3.0, 0.0, 1.0))[..., None]
 
         cloud_shade = np.clip(0.14 + 0.92 * (mu ** 0.55) * twilight, 0.12, 1.05)[..., None]
