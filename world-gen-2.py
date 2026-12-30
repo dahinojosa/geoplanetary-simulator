@@ -25,6 +25,7 @@ Non-interactive usage (CLI):
     python planet.py --seed 42 --timelapse 12 --age-step 40   # 12 frames + GIF
     python planet.py --climate-passes 10         # tighter climate convergence
     python planet.py --no-fauna                  # skip tameable animals
+    python planet.py --dev-mode                  # launch with developer mode ON
 
 The interactive TUI is entered automatically when the script is run with
 no arguments from a TTY. Any arguments, or a non-TTY stdin, fall through
@@ -44,7 +45,7 @@ from dataclasses import dataclass, asdict, fields
 from typing import Optional, List, Dict, Any
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 from collections import deque
 from scipy.ndimage import gaussian_filter
 
@@ -170,6 +171,269 @@ PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# TUNING CONSTANTS (defaults; editable live in Developer Mode)
+# ═══════════════════════════════════════════════════════════════════════
+
+OMEGA = 0.0000727220521664
+
+PLATE_BASE_WEIGHT   = 0.25
+MOUNTAIN_WEIGHT     = 0.65
+RIFT_WEIGHT         = 0.45
+FINAL_SMOOTH_RADIUS = 5
+
+CONTINENT_FREQ         = 0.8
+CONTINENT_OCTAVES      = 3
+CONTINENT_PERSISTENCE  = 0.5
+CONTINENT_LACUNARITY   = 2.0
+CONTINENT_NOISE_WEIGHT = 1.5
+
+DETAIL_FREQ            = 6.0
+DETAIL_OCTAVES         = 3
+DETAIL_PERSISTENCE     = 0.5
+DETAIL_LACUNARITY      = 2.0
+DETAIL_NOISE_WEIGHT    = 0.35
+
+MOUNTAIN_BELT_BLUR_RADIUS = 8
+MOUNTAIN_BELT_BLUR_PASSES = 3
+
+WIND_NOISE_FREQ = 4.0
+WIND_NOISE_OCTAVES = 2
+WIND_NOISE_PERSISTENCE = 0.5
+WIND_NOISE_LACUNARITY = 2.0
+
+NUM_HOTSPOTS          = 4
+HOTSPOT_CHAIN_LENGTH  = 7
+HOTSPOT_STEP_ANGLE    = 0.045
+HOTSPOT_PEAK_HEIGHT   = 1.1
+HOTSPOT_AGE_DECAY     = 0.72
+HOTSPOT_RADIUS        = 0.035
+ARC_VOLCANO_WEIGHT    = 0.9
+ARC_VOLCANO_PERCENTILE = 97
+ARC_VOLCANO_SPARSITY  = 0.85
+
+THERMAL_EROSION_ITERATIONS = 6
+THERMAL_TALUS_ANGLE        = 0.05
+THERMAL_EROSION_RATE       = 0.5
+HYDRAULIC_EROSION_STRENGTH = 0.55
+
+OROGRAPHIC_BLOCKING   = 0.6
+OROGRAPHIC_DEFLECTION = 0.5
+WIND_OROGRAPHIC_SMOOTH_RADIUS = 2
+
+CURRENT_WIND_COUPLING    = 0.8
+CURRENT_GYRE_COUPLING    = 0.9
+CURRENT_RELAX_ITERATIONS = 30
+CURRENT_RELAX_ALPHA      = 0.75
+
+# ── Coupled climate model ──────────────────────────────────────────────
+SOLAR_CONSTANT          = 1361.0
+OLR_A                   = 203.3
+OLR_B                   = 2.09
+OCEAN_ALBEDO            = 0.26
+LAND_ALBEDO             = 0.30
+ICE_ALBEDO              = 0.62
+ICE_ONSET_C             = 0.0
+ICE_TRANSITION_C        = 10.0
+HEAT_CAPACITY_LAND      = 0.22e8
+HEAT_CAPACITY_OCEAN     = 2.2e8
+CLIMATE_DIFFUSIVITY     = 0.6
+CLIMATE_PSEUDO_STEP     = 0.1
+CLIMATE_OUTER_ITERATIONS = 5
+CLIMATE_INNER_EBM_STEPS  = 14
+LAPSE_RATE_C_PER_KM     = 6.5
+MAX_ELEV_KM             = 8.0
+CORIOLIS_MIN            = 1e-5
+EQ_TRADE_BAND_DEG       = 5.0
+EQ_TRADE_BLEND_DEG      = 10.0
+TRADE_WIND_SPEED        = 0.6
+WIND_BASE_ZONAL         = 0.7
+WIND_BASE_MERIDIONAL    = 0.25
+WIND_PRESSURE_WEIGHT    = 0.5
+WIND_TURBULENCE_AMP     = 0.08
+HEMISPHERE_SMOOTH_DEG   = 8.0
+COS_LAT_MIN             = 0.3
+PRESSURE_COUPLING       = 6.0
+FRICTION_TURN_DEG       = 25.0
+FRICTION_STRENGTH       = 0.5
+AIR_DENSITY             = 1.2
+WIND_STRESS_CD          = 0.0013
+EKMAN_DEFLECTION_DEG    = 45.0
+STOMMEL_FRICTION_RAD    = 0.04
+STOMMEL_MAX_COARSE_WIDTH = 512
+TEMP_NORM_MIN_C         = -25.0
+TEMP_NORM_MAX_C         = 41.0
+ARC_VOLCANO_BLUR_SIGMA  = 3.0
+ADVECTION_COUPLING_ATMOS = 0.35
+ADVECTION_COUPLING_OCEAN = 0.55
+
+RIVER_PERCENTILE   = 98.2
+MAX_LAKES          = 10
+LAKE_MIN_ACCUM_PERCENTILE = 90
+LAKE_BASE_DEPTH    = 0.015
+LAKE_ACCUM_SCALE   = 0.008
+LAKE_MAX_CELLS     = 900
+
+MAP_CIRCUMFERENCE_KM = 40000.0
+FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+FONT_BOLD    = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+# Snapshot of original module-level tuning constants for Developer Mode reset/diff
+_DEFAULT_TUNING: Dict[str, Any] = {
+    "OMEGA": OMEGA,
+    "PLATE_BASE_WEIGHT": PLATE_BASE_WEIGHT,
+    "MOUNTAIN_WEIGHT": MOUNTAIN_WEIGHT,
+    "RIFT_WEIGHT": RIFT_WEIGHT,
+    "FINAL_SMOOTH_RADIUS": FINAL_SMOOTH_RADIUS,
+    "CONTINENT_FREQ": CONTINENT_FREQ,
+    "CONTINENT_OCTAVES": CONTINENT_OCTAVES,
+    "CONTINENT_PERSISTENCE": CONTINENT_PERSISTENCE,
+    "CONTINENT_LACUNARITY": CONTINENT_LACUNARITY,
+    "CONTINENT_NOISE_WEIGHT": CONTINENT_NOISE_WEIGHT,
+    "DETAIL_FREQ": DETAIL_FREQ,
+    "DETAIL_OCTAVES": DETAIL_OCTAVES,
+    "DETAIL_PERSISTENCE": DETAIL_PERSISTENCE,
+    "DETAIL_LACUNARITY": DETAIL_LACUNARITY,
+    "DETAIL_NOISE_WEIGHT": DETAIL_NOISE_WEIGHT,
+    "MOUNTAIN_BELT_BLUR_RADIUS": MOUNTAIN_BELT_BLUR_RADIUS,
+    "MOUNTAIN_BELT_BLUR_PASSES": MOUNTAIN_BELT_BLUR_PASSES,
+    "WIND_NOISE_FREQ": WIND_NOISE_FREQ,
+    "WIND_NOISE_OCTAVES": WIND_NOISE_OCTAVES,
+    "WIND_NOISE_PERSISTENCE": WIND_NOISE_PERSISTENCE,
+    "WIND_NOISE_LACUNARITY": WIND_NOISE_LACUNARITY,
+    "NUM_HOTSPOTS": NUM_HOTSPOTS,
+    "HOTSPOT_CHAIN_LENGTH": HOTSPOT_CHAIN_LENGTH,
+    "HOTSPOT_STEP_ANGLE": HOTSPOT_STEP_ANGLE,
+    "HOTSPOT_PEAK_HEIGHT": HOTSPOT_PEAK_HEIGHT,
+    "HOTSPOT_AGE_DECAY": HOTSPOT_AGE_DECAY,
+    "HOTSPOT_RADIUS": HOTSPOT_RADIUS,
+    "ARC_VOLCANO_WEIGHT": ARC_VOLCANO_WEIGHT,
+    "ARC_VOLCANO_PERCENTILE": ARC_VOLCANO_PERCENTILE,
+    "ARC_VOLCANO_SPARSITY": ARC_VOLCANO_SPARSITY,
+    "ARC_VOLCANO_BLUR_SIGMA": ARC_VOLCANO_BLUR_SIGMA,
+    "THERMAL_EROSION_ITERATIONS": THERMAL_EROSION_ITERATIONS,
+    "THERMAL_TALUS_ANGLE": THERMAL_TALUS_ANGLE,
+    "THERMAL_EROSION_RATE": THERMAL_EROSION_RATE,
+    "HYDRAULIC_EROSION_STRENGTH": HYDRAULIC_EROSION_STRENGTH,
+    "OROGRAPHIC_BLOCKING": OROGRAPHIC_BLOCKING,
+    "OROGRAPHIC_DEFLECTION": OROGRAPHIC_DEFLECTION,
+    "WIND_OROGRAPHIC_SMOOTH_RADIUS": WIND_OROGRAPHIC_SMOOTH_RADIUS,
+    "CURRENT_WIND_COUPLING": CURRENT_WIND_COUPLING,
+    "CURRENT_GYRE_COUPLING": CURRENT_GYRE_COUPLING,
+    "CURRENT_RELAX_ITERATIONS": CURRENT_RELAX_ITERATIONS,
+    "CURRENT_RELAX_ALPHA": CURRENT_RELAX_ALPHA,
+    "SOLAR_CONSTANT": SOLAR_CONSTANT,
+    "OLR_A": OLR_A,
+    "OLR_B": OLR_B,
+    "OCEAN_ALBEDO": OCEAN_ALBEDO,
+    "LAND_ALBEDO": LAND_ALBEDO,
+    "ICE_ALBEDO": ICE_ALBEDO,
+    "ICE_ONSET_C": ICE_ONSET_C,
+    "ICE_TRANSITION_C": ICE_TRANSITION_C,
+    "CLIMATE_DIFFUSIVITY": CLIMATE_DIFFUSIVITY,
+    "CLIMATE_PSEUDO_STEP": CLIMATE_PSEUDO_STEP,
+    "CLIMATE_INNER_EBM_STEPS": CLIMATE_INNER_EBM_STEPS,
+    "LAPSE_RATE_C_PER_KM": LAPSE_RATE_C_PER_KM,
+    "MAX_ELEV_KM": MAX_ELEV_KM,
+    "EQ_TRADE_BAND_DEG": EQ_TRADE_BAND_DEG,
+    "EQ_TRADE_BLEND_DEG": EQ_TRADE_BLEND_DEG,
+    "TRADE_WIND_SPEED": TRADE_WIND_SPEED,
+    "WIND_BASE_ZONAL": WIND_BASE_ZONAL,
+    "WIND_BASE_MERIDIONAL": WIND_BASE_MERIDIONAL,
+    "WIND_PRESSURE_WEIGHT": WIND_PRESSURE_WEIGHT,
+    "WIND_TURBULENCE_AMP": WIND_TURBULENCE_AMP,
+    "HEMISPHERE_SMOOTH_DEG": HEMISPHERE_SMOOTH_DEG,
+    "PRESSURE_COUPLING": PRESSURE_COUPLING,
+    "FRICTION_TURN_DEG": FRICTION_TURN_DEG,
+    "FRICTION_STRENGTH": FRICTION_STRENGTH,
+    "AIR_DENSITY": AIR_DENSITY,
+    "WIND_STRESS_CD": WIND_STRESS_CD,
+    "EKMAN_DEFLECTION_DEG": EKMAN_DEFLECTION_DEG,
+    "STOMMEL_FRICTION_RAD": STOMMEL_FRICTION_RAD,
+    "STOMMEL_MAX_COARSE_WIDTH": STOMMEL_MAX_COARSE_WIDTH,
+    "TEMP_NORM_MIN_C": TEMP_NORM_MIN_C,
+    "TEMP_NORM_MAX_C": TEMP_NORM_MAX_C,
+    "ADVECTION_COUPLING_ATMOS": ADVECTION_COUPLING_ATMOS,
+    "ADVECTION_COUPLING_OCEAN": ADVECTION_COUPLING_OCEAN,
+    "RIVER_PERCENTILE": RIVER_PERCENTILE,
+    "MAX_LAKES": MAX_LAKES,
+    "LAKE_MIN_ACCUM_PERCENTILE": LAKE_MIN_ACCUM_PERCENTILE,
+    "LAKE_BASE_DEPTH": LAKE_BASE_DEPTH,
+    "LAKE_ACCUM_SCALE": LAKE_ACCUM_SCALE,
+    "LAKE_MAX_CELLS": LAKE_MAX_CELLS,
+    "MAP_CIRCUMFERENCE_KM": MAP_CIRCUMFERENCE_KM,
+}
+
+_TUNING_GROUPS: Dict[str, List[str]] = {
+    "Tectonics & Noise": [
+        "PLATE_BASE_WEIGHT", "MOUNTAIN_WEIGHT", "RIFT_WEIGHT", "FINAL_SMOOTH_RADIUS",
+        "CONTINENT_FREQ", "CONTINENT_OCTAVES", "CONTINENT_PERSISTENCE", "CONTINENT_LACUNARITY",
+        "CONTINENT_NOISE_WEIGHT", "DETAIL_FREQ", "DETAIL_OCTAVES", "DETAIL_PERSISTENCE",
+        "DETAIL_LACUNARITY", "DETAIL_NOISE_WEIGHT", "MOUNTAIN_BELT_BLUR_RADIUS",
+        "MOUNTAIN_BELT_BLUR_PASSES",
+    ],
+    "Volcanism & Hotspots": [
+        "NUM_HOTSPOTS", "HOTSPOT_CHAIN_LENGTH", "HOTSPOT_STEP_ANGLE", "HOTSPOT_PEAK_HEIGHT",
+        "HOTSPOT_AGE_DECAY", "HOTSPOT_RADIUS", "ARC_VOLCANO_WEIGHT", "ARC_VOLCANO_PERCENTILE",
+        "ARC_VOLCANO_SPARSITY", "ARC_VOLCANO_BLUR_SIGMA",
+    ],
+    "Erosion & Hydrology": [
+        "THERMAL_EROSION_ITERATIONS", "THERMAL_TALUS_ANGLE", "THERMAL_EROSION_RATE",
+        "HYDRAULIC_EROSION_STRENGTH", "RIVER_PERCENTILE", "MAX_LAKES",
+        "LAKE_MIN_ACCUM_PERCENTILE", "LAKE_BASE_DEPTH", "LAKE_ACCUM_SCALE", "LAKE_MAX_CELLS",
+    ],
+    "Climate & Radiation": [
+        "SOLAR_CONSTANT", "OLR_A", "OLR_B", "OCEAN_ALBEDO", "LAND_ALBEDO", "ICE_ALBEDO",
+        "ICE_ONSET_C", "ICE_TRANSITION_C", "CLIMATE_DIFFUSIVITY", "CLIMATE_PSEUDO_STEP",
+        "CLIMATE_INNER_EBM_STEPS", "LAPSE_RATE_C_PER_KM", "MAX_ELEV_KM",
+        "TEMP_NORM_MIN_C", "TEMP_NORM_MAX_C", "ADVECTION_COUPLING_ATMOS", "ADVECTION_COUPLING_OCEAN",
+    ],
+    "Winds & Ocean Gyres": [
+        "OMEGA", "EQ_TRADE_BAND_DEG", "EQ_TRADE_BLEND_DEG", "TRADE_WIND_SPEED",
+        "WIND_BASE_ZONAL", "WIND_BASE_MERIDIONAL", "WIND_PRESSURE_WEIGHT",
+        "WIND_TURBULENCE_AMP", "WIND_NOISE_FREQ", "WIND_NOISE_OCTAVES",
+        "WIND_NOISE_PERSISTENCE", "WIND_NOISE_LACUNARITY", "HEMISPHERE_SMOOTH_DEG",
+        "PRESSURE_COUPLING", "FRICTION_TURN_DEG", "FRICTION_STRENGTH",
+        "OROGRAPHIC_BLOCKING", "OROGRAPHIC_DEFLECTION", "WIND_OROGRAPHIC_SMOOTH_RADIUS",
+        "AIR_DENSITY", "WIND_STRESS_CD", "EKMAN_DEFLECTION_DEG",
+        "CURRENT_WIND_COUPLING", "CURRENT_GYRE_COUPLING", "CURRENT_RELAX_ITERATIONS",
+        "CURRENT_RELAX_ALPHA", "STOMMEL_FRICTION_RAD", "STOMMEL_MAX_COARSE_WIDTH",
+    ],
+    "World Scale": [
+        "MAP_CIRCUMFERENCE_KM",
+    ],
+}
+
+
+def get_tuning_overrides() -> Dict[str, Any]:
+    """Return any module-level tuning constants that differ from defaults."""
+    out = {}
+    g = globals()
+    for k, default in _DEFAULT_TUNING.items():
+        if g.get(k) != default:
+            out[k] = g[k]
+    return out
+
+
+def apply_tuning_overrides(overrides: Dict[str, Any]) -> None:
+    """Apply a dict of tuning-constant overrides into module globals."""
+    g = globals()
+    for k, v in overrides.items():
+        if k in _DEFAULT_TUNING:
+            target_type = type(_DEFAULT_TUNING[k])
+            try:
+                g[k] = target_type(v)
+            except (ValueError, TypeError):
+                pass
+
+
+def reset_tuning_defaults() -> None:
+    """Restore every module-level tuning constant to its original value."""
+    g = globals()
+    for k, v in _DEFAULT_TUNING.items():
+        g[k] = v
+
+
 @dataclass
 class PlanetConfig:
     """All user-facing parameters. Everything else is a tuning constant."""
@@ -199,12 +463,12 @@ class PlanetConfig:
     glb_lat_segments: int = 180
     glb_relief_scale: float = 0.045   # peak terrain relief as a fraction of the sphere radius
     # ── climate solver ──
-    climate_passes: int = 5             # coupled temperature/wind/current iterations (more = better converged, slower)
+    climate_passes: int = 5             # coupled temperature/wind/current iterations
     # ── geologic time (see geotime.py) ──
-    geo_age_myr: Optional[float] = None # None = off; else planet age in Myr relative to this seed's present (negative = past)
-    geo_epoch_start_myr: Optional[float] = None  # optional fixed start epoch for multi-frame time-lapses
-    timelapse_frames: int = 0           # >0: render this many frames stepping through geologic time, plus a GIF
-    timelapse_step_myr: float = 50.0    # Myr between time-lapse frames
+    geo_age_myr: Optional[float] = None # None = off; else planet age in Myr
+    geo_epoch_start_myr: Optional[float] = None
+    timelapse_frames: int = 0           # >0: render N frames stepping through geologic time + GIF
+    timelapse_step_myr: float = 50.0
     # ── civil time & diurnal weather (see diurnal_weather.py) ──
     civil_date: Optional[str] = None      # 'MM-DD' or day-of-year '1'..'365'
     civil_hour: Optional[float] = None    # prime-meridian solar hour (0.0–24.0)
@@ -213,26 +477,37 @@ class PlanetConfig:
     weather_width: int = 1024             # atmospheric solver width in px (0 = full map width W)
     weather_spinup_hours: float = 48.0    # simulated hours of spin-up before rendering
     # ── tameable animals (see fauna.py) ──
-    gen_fauna: bool = True              # seed domesticable species at biome-suited founding sites
+    gen_fauna: bool = True
     # ── geopolitical agent-based layer (see geopolitics.py) ──
     enable_geopolitics: bool = False
     geo_num_provinces: int = 220
     geo_num_polities: int = 16
     geo_sim_years: int = 900
     geo_years_per_turn: int = 15
-    # ── developer / experimental modules ──
+    # ── developer mode ──
     dev_mode: bool = False
+    dev_keep_intermediates: bool = False  # don't delete temp frames in timelapses
+    dev_print_mem: bool = False           # print peak/current RSS per stage (Linux/POSIX)
+    dev_dump_config: bool = False         # automatically write {prefix}_config.json after run
+    dev_skip_gc: bool = False             # skip explicit gc.collect() before reprojection
+    dev_tuning_overrides: Optional[Dict[str, Any]] = None  # persisted tuning constant overrides
 
     def resolved_seed(self) -> int:
         return random.randint(0, 2**32 - 1) if self.seed is None else int(self.seed)
 
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        data = asdict(self)
+        ov = get_tuning_overrides()
+        data["dev_tuning_overrides"] = ov if ov else None
+        return json.dumps(data, indent=2)
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "PlanetConfig":
         valid = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in d.items() if k in valid})
+        cfg = cls(**{k: v for k, v in d.items() if k in valid})
+        if cfg.dev_tuning_overrides:
+            apply_tuning_overrides(cfg.dev_tuning_overrides)
+        return cfg
 
     def summary_lines(self) -> List[str]:
         seed_disp = "(random)" if self.seed is None else str(self.seed)
@@ -273,6 +548,27 @@ class PlanetConfig:
             f"  {'Geopolitics':<18} "
             f"{(str(self.geo_num_provinces) + ' provinces, ' + str(self.geo_num_polities) + ' polities, ' + str(self.geo_sim_years) + ' yrs') if self.enable_geopolitics else 'no'}",
         ]
+        dw_on = (self.enable_weather or self.diurnal_frames > 0
+                 or self.civil_date is not None or self.civil_hour is not None)
+        if dw_on or self.dev_mode:
+            if dw_on:
+                w_lbl = "full W" if self.weather_width <= 0 else f"{self.weather_width}px"
+                d_lbl = self.civil_date or "auto"
+                h_lbl = "12.0" if self.civil_hour is None else f"{self.civil_hour:g}"
+                f_lbl = f"{self.diurnal_frames} frames+GIF" if self.diurnal_frames > 0 else "snapshot"
+                dw_str = f"yes ({d_lbl} @{h_lbl}h, {f_lbl}, {w_lbl}, spinup {self.weather_spinup_hours:g}h)"
+            else:
+                dw_str = "no"
+            lines.append(f"  {'Diurnal weather':<18} {dw_str}")
+        if self.dev_mode:
+            ov_count = len(get_tuning_overrides())
+            flags = []
+            if self.dev_print_mem: flags.append("mem")
+            if self.dev_dump_config: flags.append("dump-cfg")
+            if self.dev_keep_intermediates: flags.append("keep-tmp")
+            if self.dev_skip_gc: flags.append("no-gc")
+            flag_str = ", ".join(flags) if flags else "none"
+            lines.append(f"  {'Developer mode':<18} " + c(f"ON ({ov_count} tuning overrides; flags: {flag_str})", Color.YELLOW))
         return lines
 
 
@@ -280,10 +576,26 @@ class PlanetConfig:
 # PROGRESS REPORTER
 # ═══════════════════════════════════════════════════════════════════════
 
+def _rss_mb() -> Optional[float]:
+    """Best-effort current resident set size in MB (no external deps)."""
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return ru / (1024.0 * 1024.0) if sys.platform == "darwin" else ru / 1024.0
+    except Exception:
+        return None
+
+
 class Progress:
     """Prints an aligned, timestamped stage-by-stage progress log."""
 
-    # Full expected stage list, so we can show "N/total" honestly.
     STAGES = [
         "Spherical grid",
         "Tectonic plates",
@@ -296,7 +608,6 @@ class Progress:
         "Insolation",
         "Climate solve (coupled)",
         "Temperature (lapse)",
-        "Precipitation",
         "Flow routing",
         "Lakes",
         "Hydraulic erosion",
@@ -309,13 +620,16 @@ class Progress:
         "Geopolitics: provinces",
         "Geopolitics: simulation",
         "Geopolitics: render",
+        "Diurnal weather",
         "Reprojection",
         "Lat/lon grid",
         "Polished map",
     ]
 
-    def __init__(self, enabled: bool = True, extra_stages: Optional[List[str]] = None):
+    def __init__(self, enabled: bool = True, print_mem: bool = False,
+                 extra_stages: Optional[List[str]] = None):
         self.enabled = enabled
+        self.print_mem = print_mem
         self.stages: List[str] = list(self.STAGES)
         if extra_stages:
             self.stages.extend(extra_stages)
@@ -338,7 +652,12 @@ class Progress:
             dt = time.time() - t0
             self.timings.append((name, dt))
             if self.enabled:
-                print(f" {c(f'{dt:>7.2f}s', Color.GREY)}")
+                mem_str = ""
+                if self.print_mem:
+                    mb = _rss_mb()
+                    if mb is not None:
+                        mem_str = f"  {c(f'[{mb:>7.1f} MB]', Color.YELLOW)}"
+                print(f" {c(f'{dt:>7.2f}s', Color.GREY)}{mem_str}")
 
     def skip(self):
         """Manually advance the counter (for optional stages we didn't run)."""
@@ -456,7 +775,7 @@ class VectorizedSimplexNoise:
         del ii, jj, kk, i1, j1, k1, i2, j2, k2
 
         def contribution(gi, xx, yy, zz):
-            t = np.float32(0.6) - xx * xx - yy * yy - zz * zz
+            t = np.float32(0.5) - xx * xx - yy * yy - zz * zz
             t = np.maximum(t, 0.0)
             g = _grad3[gi]
             dot = g[..., 0] * xx + g[..., 1] * yy + g[..., 2] * zz
@@ -467,9 +786,7 @@ class VectorizedSimplexNoise:
         n2 = contribution(gi2, x2, y2, z2); del gi2, x2, y2, z2
         n3 = contribution(gi3, x3, y3, z3); del gi3, x3, y3, z3
 
-        return np.float32(32.0) * (n0 + n1 + n2 + n3)
-
-
+        return np.float32(76.0) * (n0 + n1 + n2 + n3)
 
 
 def rotate_vector(v, axis, angle):
@@ -479,15 +796,10 @@ def rotate_vector(v, axis, angle):
 
 
 def lon_metric(H, W, lat_rows):
-    """Per-row factor (H,1) that converts a per-pixel longitude difference into
-    the same units as a per-pixel latitude difference: (dphi/dlam)/cos(lat)."""
     return ((W / (2.0 * H)) / np.maximum(np.cos(lat_rows), COS_LAT_MIN))[:, None].astype(DTYPE)
 
 
 def gradient_east_north(a, metric=None):
-    """Central-difference gradient (per pixel). Pass `metric` (see lon_metric)
-    to include the 1/cos(lat) factor so east and north components are in the
-    same physical units; poles use cross-pole neighbours, not edge replication."""
     a_wrap = np.pad(a, ((0, 0), (1, 1)), mode='wrap')
     g_east = (a_wrap[:, 2:] - a_wrap[:, :-2]) / 2.0
     a_p = _pole_pad(a, 1)
@@ -499,9 +811,6 @@ def gradient_east_north(a, metric=None):
 
 def save_vector_field(u_field, v_field, path, mask=None):
     H, W = u_field.shape
-    # Robust (percentile) normalization: a handful of sharp mountain-ridge
-    # or coastline pixels shouldn't set the scale for the whole field and
-    # wash out the broad-scale pattern everywhere else.
     u_ref = np.percentile(np.abs(u_field), 97) + 1e-9
     v_ref = np.percentile(np.abs(v_field), 97) + 1e-9
     u_n = np.clip(u_field / u_ref, -1, 1)
@@ -516,11 +825,6 @@ def save_vector_field(u_field, v_field, path, mask=None):
 
 
 def geostrophic_wind(pressure, coriolis_f, metric=None):
-    """u = -(1/f) dP/dy, v = (1/f) dP/dx — the real geostrophic-balance
-    formula relating horizontal pressure gradients to wind via the
-    Coriolis force. Regularized near the equator where f -> 0; the caller
-    blends a prescribed trade wind over the equatorial band so the sign flip
-    of f_safe never reaches the final wind field."""
     dP_east, dP_north = gradient_east_north(pressure, metric)
     f_sign = np.where(coriolis_f >= 0, 1.0, -1.0).astype(DTYPE)
     f_safe = f_sign * np.maximum(np.abs(coriolis_f), CORIOLIS_MIN)
@@ -530,10 +834,6 @@ def geostrophic_wind(pressure, coriolis_f, metric=None):
 
 
 def ageostrophic_turn(u, v, turn_deg, strength):
-    """Blend geostrophic wind with a component rotated toward low pressure,
-    approximating real surface friction's effect of turning wind out of
-    strict geostrophic balance and into highs/lows (creates convergence
-    zones like the ITCZ instead of pure straight-line flow)."""
     theta = np.radians(turn_deg)
     cs, sn = np.cos(theta), np.sin(theta)
     u_t = u * cs - v * sn
@@ -543,17 +843,6 @@ def ageostrophic_turn(u, v, turn_deg, strength):
 
 
 def make_stommel_solver(mask, lat_rows, friction=None, max_width=None):
-    """Direct (sparse-LU) solver for the linear Stommel gyre equation
-        r * lap(psi) + beta * dpsi/dx = curl_z(tau)
-    on the sphere, with psi = 0 on every coast (rigid lid). On a sphere
-    beta*psi_x = 2*Omega*dpsi/dlambda, so dividing by 2*Omega gives
-        rho * lap(psi) + dpsi/dlambda = f,     rho = r/(2*Omega).
-    The beta term makes the solution westward-intensified (a real western
-    boundary current), which the old Poisson relaxation could not produce.
-    Finite-volume form: no flux through the poles (cos = 0 there). The matrix
-    does not depend on the forcing, so it is factorised once and reused.
-    Runs on a coarsened grid (<= max_width wide) and is bilinearly
-    interpolated back. Returns solve(forcing) -> psi at full resolution."""
     from scipy import sparse
     from scipy.sparse.linalg import splu
     from scipy.ndimage import map_coordinates
@@ -568,7 +857,7 @@ def make_stommel_solver(mask, lat_rows, friction=None, max_width=None):
     dphi, dlam = np.pi / Hc, 2.0 * np.pi / Wc
     phi = np.pi / 2 - (np.arange(Hc) + 0.5) * dphi
     c_i = np.cos(phi)
-    c_half = np.sin((np.arange(Hc + 1)) * dphi)            # cos at row interfaces; 0 at both poles
+    c_half = np.sin((np.arange(Hc + 1)) * dphi)
     idx = -np.ones((Hc, Wc), dtype=np.int64)
     n = int(m_c.sum())
     idx[m_c] = np.arange(n)
@@ -578,22 +867,23 @@ def make_stommel_solver(mask, lat_rows, friction=None, max_width=None):
     ci = c_i[ii]
     I.append(me); J.append(me); V.append(np.zeros(n))
     diag = np.zeros(n)
+
     def add(nb_i, nb_j, coef):
         ok = (nb_i >= 0) & (nb_i < Hc)
         nbv = np.where(ok, idx[np.clip(nb_i, 0, Hc - 1), nb_j % Wc], -1)
         good = nbv >= 0
         I.append(me[good]); J.append(nbv[good]); V.append(coef[good])
+
     zon = friction / (ci * dlam ** 2)
     adv = ci / (2.0 * dlam)
     add(ii, jj + 1, zon + adv); add(ii, jj - 1, zon - adv)
     diag -= 2 * zon
-    cn, cs = c_half[ii], c_half[ii + 1]                    # north / south interface cos
+    cn, cs = c_half[ii], c_half[ii + 1]
     add(ii - 1, jj, friction * cn / dphi ** 2); add(ii + 1, jj, friction * cs / dphi ** 2)
     diag -= friction * (cn + cs) / dphi ** 2
     V[0] = diag
     A = sparse.csc_matrix((np.concatenate(V), (np.concatenate(I), np.concatenate(J))), shape=(n, n))
     lu = splu(A) if n else None
-    # full-res sampling coordinates (rows padded by one for interpolation)
     yy = (np.arange(H) + 0.5) * Hc / H - 0.5 + 1.0
     xx = (np.arange(W) + 0.5) * Wc / W - 0.5
     coords = np.stack(np.meshgrid(yy, xx, indexing='ij'))
@@ -611,6 +901,7 @@ def make_stommel_solver(mask, lat_rows, friction=None, max_width=None):
         grid = np.concatenate([grid[:1], grid, grid[-1:]], axis=0)
         fine = map_coordinates(grid, coords, order=1, mode='grid-wrap')
         return (fine * mask).astype(DTYPE)
+
     return solve
 
 
@@ -630,16 +921,7 @@ def pick_deposits(score, mask, pct, smooth_radius=None, dilate_radius=1):
 # ═══════════════════════════════════════════════════════════════════════
 # MAP PROJECTIONS
 # ═══════════════════════════════════════════════════════════════════════
-#
-# Each projection is defined by an *inverse* grid function that, for every
-# output pixel, returns (lon, lat) in radians plus a validity mask. We then
-# sample the equirectangular source image at those coordinates.
-#
-# The heavy work (pixel gather indices + interpolation weights + graticule
-# masks) is computed ONCE per (projection, output size) and reused across
-# every output image — that's what makes the reprojection stage fast.
 
-# Robinson projection tables (0°–90°, every 5° latitude)
 _ROB_LATS_DEG = np.arange(0, 91, 5, dtype=np.float64)
 _ROB_X = np.array([1.0000, 0.9986, 0.9954, 0.9900, 0.9822, 0.9730,
                    0.9600, 0.9427, 0.9216, 0.8962, 0.8679, 0.8350,
@@ -650,7 +932,6 @@ _ROB_Y = np.array([0.0000, 0.0620, 0.1240, 0.1860, 0.2480, 0.3100,
                    0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761,
                    1.0000], dtype=np.float64)
 
-# Equal Earth projection constants
 _EE_A1, _EE_A2, _EE_A3, _EE_A4 = 1.340264, -0.081106, 0.000893, 0.003796
 _EE_M = np.sqrt(3.0) / 2.0
 
@@ -694,7 +975,6 @@ def _grid_robinson(W, H, **_):
     x = np.linspace(-x_max, x_max, W, dtype=np.float32)
     y = np.linspace(y_max, -y_max, H, dtype=np.float32)
     xg, yg = np.meshgrid(x, y)
-
     y_target = np.clip(np.abs(yg) / y_max, 0.0, 1.0)
     phi_deg = np.interp(y_target, _ROB_Y, _ROB_LATS_DEG)
     phi = np.radians(phi_deg)
@@ -734,8 +1014,6 @@ def _grid_equal_earth(W, H, **_):
     x = np.linspace(-x_max, x_max, W, dtype=np.float32)
     y = np.linspace(y_max, -y_max, H, dtype=np.float32)
     xg, yg = np.meshgrid(x, y)
-
-    # Newton iteration to invert y(θ)
     theta = yg / _EE_A1
     for _ in range(15):
         t2 = theta * theta
@@ -743,7 +1021,6 @@ def _grid_equal_earth(W, H, **_):
         f = theta * (_EE_A1 + _EE_A2*t2 + t6*(_EE_A3 + _EE_A4*t2)) - yg
         fp = _EE_A1 + 3*_EE_A2*t2 + t6*(7*_EE_A3 + 9*_EE_A4*t2)
         theta = theta - f / (fp + 1e-12)
-
     t2 = theta * theta
     t6 = t2 * t2 * t2
     denom = _EE_M * (_EE_A1 + 3*_EE_A2*t2 + t6*(7*_EE_A3 + 9*_EE_A4*t2))
@@ -767,10 +1044,8 @@ def _grid_orthographic(W, H, center_lat=20.0, center_lon=0.0, **_):
     rho_c = np.clip(rho, 0.0, 1.0)
     cc = np.arcsin(rho_c)
     sinc, cosc = np.sin(cc), np.cos(cc)
-
     safe = rho > 1e-6
     rho_safe = np.where(safe, rho, 1.0)
-
     lat = np.where(
         safe,
         np.arcsin(np.clip(cosc * np.sin(lat0) +
@@ -824,37 +1099,26 @@ PROJECTIONS: Dict[str, Dict[str, Any]] = {
 
 def precompute_reprojection(proj_name, W_src, H_src, out_w,
                             nearest=False, **proj_kwargs):
-    """Compute pixel gather indices and (optionally) bilinear weights ONCE.
-
-    Returns a dict that can be passed to `apply_reprojection` for any number
-    of images that share the same source size and target geometry.
-    """
     entry = PROJECTIONS[proj_name]
     out_h = max(1, int(round(out_w / entry["aspect"])))
     lon_g, lat_g, valid = entry["func"](out_w, out_h, **proj_kwargs)
-
-    # Map lon/lat → fractional source pixel coordinates.
     x = np.mod((lon_g / (2*np.pi) + 0.5) * W_src, W_src)
-    y = np.clip((0.5 - lat_g / np.pi) * H_src - 0.5, 0, H_src - 1)   # source rows are cell-centred
-
+    y = np.clip((0.5 - lat_g / np.pi) * H_src - 0.5, 0, H_src - 1)
     if nearest:
         xi = np.round(x).astype(np.int32) % W_src
         yi = np.clip(np.round(y).astype(np.int32), 0, H_src - 1)
         return dict(out_h=out_h, valid=valid, lon_g=lon_g, lat_g=lat_g,
                     nearest=True, xi=xi, yi=yi)
-
     x0 = np.floor(x).astype(np.int32)
     y0 = np.floor(y).astype(np.int32)
     x1 = (x0 + 1) % W_src
     y1 = np.minimum(y0 + 1, H_src - 1)
     fx = (x - x0).astype(np.float32)
     fy = (y - y0).astype(np.float32)
-
     w00 = ((1 - fx) * (1 - fy)).astype(np.float32)
     w10 = (fx       * (1 - fy)).astype(np.float32)
     w01 = ((1 - fx) * fy      ).astype(np.float32)
     w11 = (fx       * fy      ).astype(np.float32)
-
     return dict(out_h=out_h, valid=valid, lon_g=lon_g, lat_g=lat_g,
                 nearest=False,
                 x0=x0, x1=x1, y0=y0, y1=y1,
@@ -862,7 +1126,6 @@ def precompute_reprojection(proj_name, W_src, H_src, out_w,
 
 
 def apply_reprojection(src, pre):
-    """Apply a cached reprojection to one image (2D grayscale or 3D RGB/RGBA)."""
     if pre.get("nearest", False):
         out = src[pre["yi"], pre["xi"]]
     else:
@@ -879,23 +1142,19 @@ def apply_reprojection(src, pre):
             out = np.clip(out, 0, 255).astype(np.uint8)
         else:
             out = out.astype(src.dtype)
-
     if not pre["valid"].all():
         out[~pre["valid"]] = 0
     return out
 
 
 def precompute_graticule(lon_g, lat_g, valid, spacing_deg):
-    """Compute the lat/lon line mask and edge labels ONCE."""
     sp = np.radians(spacing_deg)
     lat_vals = np.arange(-np.pi/2 + sp, np.pi/2 - 1e-6, sp)
     lon_vals = np.arange(-np.pi,       np.pi - 1e-6, sp)
-
     masks = np.zeros(lon_g.shape, dtype=bool)
     labels = []
 
     def _crossings(d):
-        # The product is computed once per axis, not twice.
         prod_h = d[:, :-1] * d[:, 1:]
         prod_v = d[:-1, :] * d[1:, :]
         m = np.zeros_like(d, dtype=bool)
@@ -913,7 +1172,6 @@ def precompute_graticule(lon_g, lat_g, valid, spacing_deg):
             i = int(np.argmin(cc))
             labels.append((int(rr[i]), int(cc[i]),
                            f"{int(round(np.degrees(v)))}\u00b0"))
-
     for v in lon_vals:
         d = np.mod(lon_g - v + np.pi, 2*np.pi) - np.pi
         m = _crossings(d) & valid
@@ -923,32 +1181,25 @@ def precompute_graticule(lon_g, lat_g, valid, spacing_deg):
             i = int(np.argmin(rr))
             labels.append((int(rr[i]), int(cc[i]),
                            f"{int(round(np.degrees(v)))}\u00b0"))
-
     return masks, labels
 
 
 def overlay_graticule(pil_img, mask, labels,
                       line_color=(255, 255, 255), line_alpha=110):
-    """Stamp a precomputed graticule mask + labels onto a PIL image."""
     from PIL import ImageDraw, ImageFont
-
     if pil_img.mode not in ("RGB", "RGBA"):
         pil_img = pil_img.convert("RGB")
-
     arr = np.array(pil_img)
     a = line_alpha / 255.0
     rgb = np.array(line_color, dtype=np.float32)
     arr[mask] = (arr[mask].astype(np.float32) * (1 - a) + rgb * a).astype(np.uint8)
-
     out = Image.fromarray(arr)
     draw = ImageDraw.Draw(out)
-
     try:
         fsize = max(10, arr.shape[1] // 90)
         font = _font(FONT_REGULAR, fsize)
     except OSError:
         font = ImageFont.load_default()
-
     for r, cc, txt in labels:
         try:
             draw.text((cc + 3, r + 3), txt, font=font,
@@ -961,7 +1212,6 @@ def overlay_graticule(pil_img, mask, labels,
 
 
 def save_latlon_npz(path, proj_name, out_w, **proj_kwargs):
-    """Write lon/lat/valid grids (radians) for the projected map to .npz."""
     entry = PROJECTIONS[proj_name]
     out_h = max(1, int(round(out_w / entry["aspect"])))
     lon_g, lat_g, valid = entry["func"](out_w, out_h, **proj_kwargs)
@@ -970,132 +1220,7 @@ def save_latlon_npz(path, proj_name, out_w, **proj_kwargs):
              lon_units=np.array("radians"), lat_units=np.array("radians"))
 
 
-# ═══════════════════════════════════════════════════════════════════════
-# TUNING CONSTANTS (not user-facing)
-# ═══════════════════════════════════════════════════════════════════════
-
-OMEGA = 0.0000727220521664
-
-PLATE_BASE_WEIGHT   = 0.25
-MOUNTAIN_WEIGHT     = 0.65
-RIFT_WEIGHT         = 0.45
-FINAL_SMOOTH_RADIUS = 5
-
-CONTINENT_FREQ         = 0.8
-CONTINENT_OCTAVES      = 3
-CONTINENT_PERSISTENCE  = 0.5
-CONTINENT_LACUNARITY   = 2.0
-CONTINENT_NOISE_WEIGHT = 1.5
-
-DETAIL_FREQ            = 6.0
-DETAIL_OCTAVES         = 3
-DETAIL_PERSISTENCE     = 0.5
-DETAIL_LACUNARITY      = 2.0
-DETAIL_NOISE_WEIGHT    = 0.35
-
-MOUNTAIN_BELT_BLUR_RADIUS = 8
-MOUNTAIN_BELT_BLUR_PASSES = 3
-
-WIND_NOISE_FREQ = 4.0       # mesoscale eddies (was 2.0: planetary-scale wobble; 10 with 5 octaves was pixel-scale speckle)
-WIND_NOISE_OCTAVES = 2
-WIND_NOISE_PERSISTENCE = 0.5
-WIND_NOISE_LACUNARITY = 2.0
-
-NUM_HOTSPOTS          = 4
-HOTSPOT_CHAIN_LENGTH  = 7
-HOTSPOT_STEP_ANGLE    = 0.045
-HOTSPOT_PEAK_HEIGHT   = 1.1
-HOTSPOT_AGE_DECAY     = 0.72
-HOTSPOT_RADIUS        = 0.035
-ARC_VOLCANO_WEIGHT    = 0.9
-ARC_VOLCANO_PERCENTILE = 97
-ARC_VOLCANO_SPARSITY  = 0.85
-
-THERMAL_EROSION_ITERATIONS = 6
-THERMAL_TALUS_ANGLE        = 0.05
-THERMAL_EROSION_RATE       = 0.5
-HYDRAULIC_EROSION_STRENGTH = 0.55
-
-OROGRAPHIC_BLOCKING   = 0.6    # max fraction of the upslope wind component removed
-OROGRAPHIC_DEFLECTION = 0.5    # fraction of that component redirected along the contours
-WIND_OROGRAPHIC_SMOOTH_RADIUS = 2
-
-CURRENT_WIND_COUPLING    = 0.8
-CURRENT_GYRE_COUPLING    = 0.9
-CURRENT_RELAX_ITERATIONS = 30
-CURRENT_RELAX_ALPHA      = 0.75
-
-# ── Coupled climate model (energy balance + geostrophic circulation) ────
-# Real, textbook relations (Budyko–Sellers energy balance, geostrophic
-# wind, Ekman transport, Sverdrup vorticity balance), solved iteratively
-# and coupled to each other and to the planet's own geography, rather
-# than a single fixed formula.
-SOLAR_CONSTANT          = 1361.0     # W/m^2, real TOA solar constant
-OLR_A                   = 203.3      # Budyko–Sellers outgoing-longwave intercept (W/m^2)
-OLR_B                   = 2.09       # Budyko–Sellers outgoing-longwave slope (W/m^2 per °C)
-# Budyko-Sellers A/B are calibrated to PLANETARY albedo (surface + cloud), so
-# the ocean value is ~0.26, not the 0.08 open-water surface albedo (which gave
-# +60 C tropical oceans once the EBM was actually allowed to converge).
-OCEAN_ALBEDO            = 0.26
-LAND_ALBEDO             = 0.30
-ICE_ALBEDO              = 0.62
-ICE_ONSET_C             = 0.0        # ice fraction starts to rise below this temperature...
-ICE_TRANSITION_C        = 10.0       # ...and reaches 100% this many degrees colder (smooth ramp)
-HEAT_CAPACITY_LAND      = 0.22e8     # J/m^2/K — low thermal inertia
-HEAT_CAPACITY_OCEAN     = 2.2e8      # J/m^2/K — ocean mixed layer, ~10x land
-CLIMATE_DIFFUSIVITY     = 0.6        # turbulent heat-diffusion coefficient
-CLIMATE_PSEUDO_STEP     = 0.1        # dt/C per iteration (K per W/m^2). Local pseudo-time stepping: dt_i = this * C_i,
-                                     # so heat capacity (which cancels at steady state) cannot bias land vs ocean.
-CLIMATE_OUTER_ITERATIONS  = 5        # default for PlanetConfig.climate_passes (--climate-passes): T <-> wind <-> currents coupling loop
-CLIMATE_INNER_EBM_STEPS  = 14       # 70 steps at dt/C*B = 0.21 -> e^-14 of the initial error        # EBM time-steps relaxed per outer iteration
-LAPSE_RATE_C_PER_KM     = 6.5        # real atmospheric lapse rate
-MAX_ELEV_KM             = 8.0        # altitude(1.0) maps to this many km
-CORIOLIS_MIN            = 1e-5
-EQ_TRADE_BAND_DEG       = 5.0        # |lat| below this: prescribed trade winds replace geostrophy
-EQ_TRADE_BLEND_DEG      = 10.0       # width of the smooth hand-over to geostrophic wind
-TRADE_WIND_SPEED        = 0.6        # prescribed easterly speed (normalised wind units)
-# Surface circulation. The temperature-derived pressure field is monotonic in
-# latitude, so on its own it gives one equatorward flow per hemisphere (no
-# westerlies, hence no gyres and a degenerate wind-stress curl). A prescribed
-# three-cell zonal-mean circulation (trades / westerlies / polar easterlies,
-# Hadley-Ferrel-polar meridional flow) is therefore the backbone, and the
-# pressure-driven wind (coastal lows, monsoon-like flow) modulates it.
-WIND_BASE_ZONAL         = 0.7        # amplitude of the prescribed zonal wind
-WIND_BASE_MERIDIONAL    = 0.25       # amplitude of the prescribed meridional flow
-WIND_PRESSURE_WEIGHT    = 0.5        # weight of the pressure-driven (geostrophic) wind
-WIND_TURBULENCE_AMP     = 0.08       # eddy noise amplitude (normalised wind units)
-HEMISPHERE_SMOOTH_DEG   = 8.0        # width of the smooth +1/-1 hemisphere transition
-COS_LAT_MIN             = 0.3        # floor on cos(lat) in 1/cos(lat) metric factors
-PRESSURE_COUPLING       = 6.0        # thermal-low strength per °C anomaly
-FRICTION_TURN_DEG       = 25.0       # ageostrophic inflow angle toward lows
-FRICTION_STRENGTH       = 0.5
-AIR_DENSITY             = 1.2
-WIND_STRESS_CD          = 0.0013     # ocean drag coefficient
-EKMAN_DEFLECTION_DEG    = 45.0       # classic Ekman surface-current deflection
-STOMMEL_FRICTION_RAD    = 0.04       # r/(2*Omega): western-boundary-layer width in radians
-STOMMEL_MAX_COARSE_WIDTH = 512       # the gyre solve runs on a grid at most this wide
-TEMP_NORM_MIN_C         = -25.0      # fixed (absolute) range used to normalise temperature
-TEMP_NORM_MAX_C         = 41.0       # => biome thresholds 0.15/0.30/0.45/0.65 = -15/-5/5/18 C
-ARC_VOLCANO_BLUR_SIGMA  = 3.0        # extra softening of the arc-volcanism field (px)
-ADVECTION_COUPLING_ATMOS = 0.35
-ADVECTION_COUPLING_OCEAN = 0.55
-
-RIVER_PERCENTILE   = 98.2
-MAX_LAKES          = 10
-LAKE_MIN_ACCUM_PERCENTILE = 90
-LAKE_BASE_DEPTH    = 0.015
-LAKE_ACCUM_SCALE   = 0.008
-LAKE_MAX_CELLS     = 900
-
-MAP_CIRCUMFERENCE_KM = 40000.0
-FONT_REGULAR = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-FONT_BOLD    = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-
-
 def _font(path, size):
-    """Load a TrueType font portably: the hard-coded Linux path first, then the
-    bare file name (Pillow searches the platform font directories), then
-    Pillow's built-in scalable default, then the tiny bitmap font."""
     from PIL import ImageFont
     for cand in (path, os.path.basename(path)):
         try:
@@ -1116,11 +1241,9 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     if cfg.output_glb and not _HAVE_TRIMESH:
         raise RuntimeError("GLB export needs the 'trimesh' package (pip install trimesh). "
                            "Install it or disable GLB export.")
-    """
-    Run the full generation pipeline for `cfg`. `progress` is a Progress
-    reporter that receives `with progress.stage(name):` blocks. Returns a
-    small summary dict (seed used, runtime, output files written).
-    """
+    if cfg.dev_tuning_overrides:
+        apply_tuning_overrides(cfg.dev_tuning_overrides)
+
     W, H = cfg.W, cfg.H
     seed = cfg.resolved_seed()
     climate_passes = int(cfg.climate_passes)
@@ -1136,18 +1259,19 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         print()
         print(c("  Generating planet", Color.BOLD, Color.BR_CYAN))
         print(c(f"  seed = {seed}", Color.GREY))
+        if cfg.dev_mode:
+            ov = len(get_tuning_overrides())
+            print(c(f"  dev mode = ON ({ov} tuning override{'s' if ov != 1 else ''})", Color.YELLOW))
         print()
 
     rng = np.random.default_rng(seed)
     geo_ledger = None
     written = []
-    binary_outputs = set()   # files that want nearest-neighbour reprojection
+    binary_outputs = set()
 
     # ── Spherical grid ───────────────────────────────────────────────
     with progress.stage("Spherical grid"):
         lon = np.linspace(-np.pi, np.pi, W, endpoint=False, dtype=DTYPE)
-        # Cell-centred rows: no row sits exactly on a pole, so the poles are not
-        # W duplicated points (fixes degenerate polar flow/blur/gradient artefacts).
         lat = (np.pi/2 - (np.arange(H) + 0.5) * (np.pi / H)).astype(DTYPE)
         lon_grid, lat_grid = np.meshgrid(lon, lat)
         metric_rows = lon_metric(H, W, lat.astype(np.float64))
@@ -1165,8 +1289,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         north_y = -sin_lat * sin_lon
         north_z = cos_lat
 
-        coriolis_f = 2 * OMEGA * sin_lat.astype(np.float64)
-        coriolis_f = coriolis_f.astype(DTYPE)
+        coriolis_f = (2 * OMEGA * sin_lat.astype(np.float64)).astype(DTYPE)
 
     noise_gen = VectorizedSimplexNoise(seed=seed)
 
@@ -1195,8 +1318,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             v /= np.linalg.norm(v, axis=1, keepdims=True)
             return v
 
-        # All plate parameters are drawn up front in the exact original RNG order,
-        # then plate seeds are rotated to the requested geologic age.
         plate_seeds0 = random_unit_vectors(num_plates, rng)
         euler_poles = random_unit_vectors(num_plates, rng)
         angular_speeds = rng.uniform(0.4, 1.2, size=num_plates)
@@ -1249,15 +1370,15 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             qz = pz + mat_disp[2]
             inv_q = np.float32(1.0) / np.sqrt(qx * qx + qy * qy + qz * qz + np.float32(1e-12))
             qx, qy, qz = qx * inv_q, qy * inv_q, qz * inv_q
+            mat_warp = geotime.compute_plate_warp(qx, qy, qz, warp_fbm_fn)
             mat_plate_id = geotime.assign_plates(
-                qx, qy, qz, plate_seeds0, warp_xyz=warp_xyz, chunk_rows=CHUNK_ROWS)
-            del mat_disp
+                qx, qy, qz, plate_seeds0, warp_xyz=mat_warp, chunk_rows=CHUNK_ROWS)
+            del mat_warp, mat_disp
         del warp_xyz
 
     # ── Volcanism & hotspots ─────────────────────────────────────────
     with progress.stage("Volcanism & hotspots"):
         volcanic_field = np.zeros((H, W), dtype=DTYPE)
-
         hotspot_seeds = random_unit_vectors(NUM_HOTSPOTS, rng)
         for h in range(NUM_HOTSPOTS):
             p0 = hotspot_seeds[h]
@@ -1276,8 +1397,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                     ang_dist = np.arccos(cos_dist)
                     volcanic_field[row_start:row_end] += (amplitude * np.exp(-(ang_dist / HOTSPOT_RADIUS) ** 2)).astype(DTYPE)
 
-        # Subduction-polarity arc volcanism on the overriding plate with high-frequency
-        # crust-anchored sparsity so volcanoes stay sharp peaks across geologic time.
         arc_stress = arc_potential if (arc_potential > 0).any() else np.maximum(stress_smooth, 0.0)
         arc_thresh = np.percentile(arc_stress, ARC_VOLCANO_PERCENTILE)
         arc_candidates = arc_stress > arc_thresh
@@ -1301,7 +1420,11 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
 
     # ── Altitude assembly ────────────────────────────────────────────
     with progress.stage("Altitude assembly"):
-        altitude  = (PLATE_BASE_WEIGHT * plate_base[mat_plate_id]).astype(DTYPE)
+        plate_base_field = (PLATE_BASE_WEIGHT * plate_base[mat_plate_id]).astype(DTYPE)
+        # Smooth out the hard Voronoi plate step so plates blend gently
+        plate_base_field = box_blur(plate_base_field, 18)
+
+        altitude  = plate_base_field
         altitude += tectonic_delta
         altitude += MOUNTAIN_WEIGHT * np.maximum(  stress_smooth, 0)
         altitude -= RIFT_WEIGHT     * np.maximum(- stress_smooth, 0)
@@ -1310,7 +1433,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         altitude += volcanic_field
         altitude  = box_blur(altitude, FINAL_SMOOTH_RADIUS)
         altitude_pre_erosion = altitude.copy()
-        del continent_field, detail_field, tectonic_delta, mat_plate_id
+        del plate_base_field, continent_field, detail_field, tectonic_delta, mat_plate_id
 
     # ── Thermal erosion ──────────────────────────────────────────────
     with progress.stage("Thermal erosion"):
@@ -1337,8 +1460,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         alt_above_sea_norm = (alt_above_sea / (max_land_alt - sea_level + 1e-9)).astype(DTYPE)
 
     # ── Insolation ───────────────────────────────────────────────────
-    # Real daily-average top-of-atmosphere insolation formula from orbital
-    # mechanics (hour-angle integral of the solar zenith angle over a day).
     with progress.stage("Insolation"):
         tilt = np.radians(tilt_deg)
         decl = {"summer_solstice": tilt, "winter_solstice": -tilt}.get(season, 0.0)
@@ -1351,258 +1472,87 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                     np.cos(lat_arr) * np.cos(decl) * np.sin(H_ang)) / np.pi
 
         insolation = daily_insolation(lat_grid.astype(np.float64), decl).astype(DTYPE)
-        absorbed_forcing = np.clip(insolation, 0, None) * SOLAR_CONSTANT
 
-    # ── Climate solve (coupled) ───────────────────────────────────────
-    # A real, iteratively-coupled atmosphere/ocean climate model instead
-    # of independent hardcoded formulas:
-    #   1. Temperature relaxes toward a Budyko–Sellers radiative energy
-    #      balance (absorbed shortwave vs. linearized outgoing longwave),
-    #      plus heat diffusion and advection by the wind/current fields.
-    #   2. Pressure is derived from the resulting temperature field
-    #      (thermal lows over warm regions).
-    #   3. Wind is the geostrophic balance on that pressure field
-    #      (Coriolis vs. pressure-gradient force), with a frictional
-    #      ageostrophic term that turns air into lows (real convergence
-    #      zones emerge — e.g. an ITCZ — rather than a fixed band).
-    #   4. Ocean currents: Ekman transport (45° wind deflection) plus
-    #      wind-driven gyres from the linear Stommel equation
-    #      r*lap(psi) + beta*psi_x = curl(tau), solved directly (sparse LU)
-    #      with psi = 0 on coasts, giving westward-intensified gyres.
-    #   5. Steps 1–4 feed back into each other for several outer
-    #      iterations until the whole system has converged together.
-    # Everything above responds to THIS planet's actual insolation,
-    # tilt, season and geography — change any of those and the pattern
-    # that comes out changes too, instead of being fixed in advance.
+    # ── Climate solve & precipitation (coupled) ──────────────────────
     with progress.stage("Climate solve (coupled)"):
-        # smooth sign(lat): a hard +/-1 flip made Ekman currents and coastal deflection jump at the equator
-        hemisphere_sign = np.tanh(np.sign(1.0) * lat_grid / np.radians(HEMISPHERE_SMOOTH_DEG)).astype(DTYPE)
-        base_u = (-WIND_BASE_ZONAL * np.cos(4 * lat_grid)).astype(DTYPE)
-        base_v = (-WIND_BASE_MERIDIONAL * np.tanh(lat_grid / np.radians(HEMISPHERE_SMOOTH_DEG)) * np.cos(4 * lat_grid)).astype(DTYPE)
+        import climate
 
-        grad_east, grad_north = grad_en(altitude)
-        slope_mag = np.sqrt(grad_east**2 + grad_north**2)
-        slope_norm = np.clip(slope_mag / (np.percentile(slope_mag, 95) + 1e-9), 0, 1).astype(DTYPE)
-        terrain_factor = alt_above_sea_norm * slope_norm
-
-        land_smooth = gaussian_filter(land_mask.astype(DTYPE), sigma=10, mode='wrap')
-        coast_n_east, coast_n_north = grad_en(land_smooth)
-        coast_n_mag = np.sqrt(coast_n_east**2 + coast_n_north**2) + 1e-9
-        coast_n_east_hat = (coast_n_east / coast_n_mag).astype(DTYPE)
-        coast_n_north_hat = (coast_n_north / coast_n_mag).astype(DTYPE)
-        # The unit normals exist everywhere offshore (even where the blurred-land gradient is ~0) and
-        # vanish abruptly at the 1e-9 floor, which drew straight-edged slabs of "deflected" current far
-        # from any coast. Weight the deflection by proximity: full strength within ~1 sigma of the shore.
-        coast_w = np.clip(coast_n_mag / 0.02, 0.0, 1.0).astype(DTYPE)
-        del land_smooth, coast_n_east, coast_n_north, coast_n_mag
-
-
-        # First guess: pure local radiative equilibrium, no transport yet.
-        T_c = ((absorbed_forcing * (1 - LAND_ALBEDO) - OLR_A) / OLR_B).astype(DTYPE)
-
-        u = np.zeros((H, W), dtype=DTYPE)
-        v = np.zeros((H, W), dtype=DTYPE)
-        current_u = np.zeros((H, W), dtype=DTYPE)
-        current_v = np.zeros((H, W), dtype=DTYPE)
-        psi = np.zeros((H, W), dtype=DTYPE)
-
-        # beta = planetary vorticity gradient (d(f)/d(north)) needed for
-        # the real Sverdrup relation between wind-stress curl and transport.
-        stommel_solve = make_stommel_solver(ocean_mask, lat.astype(np.float64))
-
-        # ---- physical-unit heat diffusion (conservative, resolution independent) ----
-        # The old diffusion was a 5-px blur in PIXEL units (resolution dependent,
-        # ~1e-4 of a physical D). Here C*dT/dt = D*lap(T) is solved per step as
-        #   zonal : exact Gaussian along each parallel (FFT, width sigma/cos(lat))
-        #   merid : backward-Euler finite-volume diffusion, (1/cos)d/dphi(cos dT/dphi),
-        #           tridiagonal solve, zero flux through the poles. Total
-        #           area-weighted heat is conserved exactly (no spurious cooling).
-        from scipy.linalg import solve_banded
-        _cos_z = np.maximum(np.cos(lat.astype(np.float64)), 1e-3)
-        _m_zonal = np.fft.rfftfreq(W, d=1.0 / W)
-        _dphi = np.pi / H
-        _c_i = np.cos(lat.astype(np.float64))
-        _c_half = np.sin(np.arange(H + 1) * _dphi)
-        def _merid_bands(kappa):
-            lo = -kappa * _c_half[:-1] / (_c_i * _dphi ** 2)       # coupling to row i-1 (north)
-            up = -kappa * _c_half[1:] / (_c_i * _dphi ** 2)        # coupling to row i+1 (south)
-            ab = np.zeros((3, H))
-            ab[1] = 1.0 - lo - up
-            ab[0, 1:] = up[:-1]
-            ab[2, :-1] = lo[1:]
-            return ab
-        def _diffuse_one(T, sg, kappa, ab):
-            A = np.fft.rfft(T, axis=1)
-            A *= np.exp(-0.5 * (_m_zonal[None, :] * sg / _cos_z[:, None]) ** 2)
-            z = np.fft.irfft(A, n=W, axis=1)
-            return solve_banded((1, 1), ab, z).astype(DTYPE)
-        # Steady-state solve with LOCAL pseudo-time stepping (dt_i = eps * C_i): every term is
-        # divided by the per-pixel heat capacity, so dt/C = eps everywhere (heat capacity cancels
-        # at equilibrium; using one global dt would make land and ocean converge to different
-        # fixed points through splitting error). Implicit in the OLR term => stable.
-        _eps = CLIMATE_PSEUDO_STEP
-        _kappa = CLIMATE_DIFFUSIVITY * _eps                      # rad^2 of diffusion per step
-        _sigma = float(np.sqrt(2 * _kappa))
-        _ab = _merid_bands(_kappa)
-        implicit_den = np.float32(1.0 + _eps * OLR_B)
-        albedo_base = np.where(ocean_mask, OCEAN_ALBEDO, LAND_ALBEDO).astype(DTYPE)
-
-        # equatorial band: geostrophy is invalid, so a prescribed trade wind is blended in
-        _lat_deg = np.degrees(lat.astype(np.float64))[:, None] * np.ones((1, W))
-        _t = np.clip((np.abs(_lat_deg) - EQ_TRADE_BAND_DEG) / EQ_TRADE_BLEND_DEG, 0.0, 1.0)
-        eq_weight = (1.0 - _t * _t * (3.0 - 2.0 * _t)).astype(DTYPE)          # 1 at equator -> 0 poleward
-        trade_u = (-TRADE_WIND_SPEED * np.ones((H, W))).astype(DTYPE)
-        trade_v = (-0.15 * TRADE_WIND_SPEED * np.sign(_lat_deg)).astype(DTYPE)  # slight equatorward drift
-        outside_eq = np.abs(_lat_deg) > (EQ_TRADE_BAND_DEG + EQ_TRADE_BLEND_DEG)
-        del _lat_deg, _t
-
-        # Wind turbulence doesn't depend on anything the coupling loop changes,
-        # so evaluate the 6-octave noise field exactly once.
-        wind_noise = fbm_array(px*1.7, py*1.7, pz*1.7, WIND_NOISE_FREQ, WIND_NOISE_OCTAVES,
-                                WIND_NOISE_PERSISTENCE, WIND_NOISE_LACUNARITY)
-        # independent field for v (the same field in u and v biased turbulence diagonally)
-        wind_noise_v = fbm_array(px*1.7 + 7.3, py*1.7 - 3.1, pz*1.7 + 5.9, WIND_NOISE_FREQ, WIND_NOISE_OCTAVES,
-                                  WIND_NOISE_PERSISTENCE, WIND_NOISE_LACUNARITY)
-        _g_mag = np.sqrt(grad_east**2 + grad_north**2) + 1e-9
-        slope_dir_e = (grad_east / _g_mag).astype(DTYPE)     # unit upslope direction
-        slope_dir_n = (grad_north / _g_mag).astype(DTYPE)
-        del _g_mag
-
-        for _outer in range(climate_passes):
-            # --- Budyko–Sellers energy balance, implicit pseudo-time stepping ---
-            # radiation + advection: implicit in the OLR term (unconditionally
-            # stable), per-pixel heat capacity for EVERY term (ocean included);
-            # then diffusion as an exact Gaussian heat-kernel step per surface type.
-            for _inner in range(CLIMATE_INNER_EBM_STEPS):
-                # smooth ice-albedo ramp (no hard threshold -> no polar runaway / seam)
-                f_ice = np.clip((ICE_ONSET_C - T_c) / ICE_TRANSITION_C, 0.0, 1.0).astype(DTYPE)
-                albedo = ((1.0 - f_ice) * albedo_base + f_ice * ICE_ALBEDO).astype(DTYPE)
-                # advective heat flux from the current wind/current guess
-                dT_east, dT_north = grad_en(T_c)
-                advect_atmos = -(u * dT_east + v * dT_north) * ADVECTION_COUPLING_ATMOS
-                advect_ocean = -(current_u * dT_east + current_v * dT_north) * ADVECTION_COUPLING_OCEAN
-                advect_ocean = (advect_ocean * ocean_mask).astype(DTYPE)
-                F = absorbed_forcing * (1 - albedo) - OLR_A + advect_atmos + advect_ocean
-                T_c = ((T_c + _eps * F) / implicit_den).astype(DTYPE)
-                T_c = _diffuse_one(T_c, _sigma, _kappa, _ab)
-
-            # --- pressure from temperature: real thermal-low mechanism ---
-            pressure = box_blur((-PRESSURE_COUPLING * (T_c - T_c.mean())).astype(DTYPE), 3)
-
-            # --- geostrophic + frictional wind ---
-            u_g, v_g = geostrophic_wind(pressure, coriolis_f, metric_rows)
-            u, v = ageostrophic_turn(u_g, v_g, FRICTION_TURN_DEG * hemisphere_sign, FRICTION_STRENGTH)
-            wind_mag = np.sqrt(u * u + v * v)
-            # scale from the extratropics only, so near-equatorial (f -> 0) winds
-            # cannot set the normalisation and wash out the mid-latitude circulation
-            wind_scale = np.percentile(wind_mag[outside_eq], 98) + 1e-9
-            u, v = (u / wind_scale).astype(DTYPE), (v / wind_scale).astype(DTYPE)
-            u = np.clip(u, -3.0, 3.0); v = np.clip(v, -3.0, 3.0)
-            u = (WIND_PRESSURE_WEIGHT * u + base_u).astype(DTYPE)
-            v = (WIND_PRESSURE_WEIGHT * v + base_v).astype(DTYPE)
-            u = ((1 - eq_weight) * u + eq_weight * trade_u).astype(DTYPE)
-            v = ((1 - eq_weight) * v + eq_weight * trade_v).astype(DTYPE)
-
-            # small-scale turbulence (field precomputed once above the loop)
-            u = u + WIND_TURBULENCE_AMP * wind_noise
-            v = v + WIND_TURBULENCE_AMP * wind_noise_v
-
-            # Orography acts on the wind that's already there: a fraction of the
-            # upslope component is removed (blocking) and a fraction of it is
-            # turned along the contours (deflection). Both scale with the LOCAL
-            # wind speed, so mountains can bend the circulation but never
-            # overwrite it the way an additive offset could.
-            upslope = np.clip(u * slope_dir_e + v * slope_dir_n, 0, None)
-            block = OROGRAPHIC_BLOCKING * terrain_factor
-            orographic_turn = OROGRAPHIC_DEFLECTION * terrain_factor
-            u = u - block * upslope * slope_dir_e + orographic_turn * upslope * (-slope_dir_n) * hemisphere_sign
-            v = v - block * upslope * slope_dir_n + orographic_turn * upslope * ( slope_dir_e) * hemisphere_sign
-            del upslope, block, orographic_turn
-            u = box_blur(u, WIND_OROGRAPHIC_SMOOTH_RADIUS)
-            v = box_blur(v, WIND_OROGRAPHIC_SMOOTH_RADIUS)
-
-            # --- wind stress on the ocean ---
-            wind_mag = np.sqrt(u * u + v * v)
-            tau_u = (AIR_DENSITY * WIND_STRESS_CD * wind_mag * u * ocean_mask).astype(DTYPE)
-            tau_v = (AIR_DENSITY * WIND_STRESS_CD * wind_mag * v * ocean_mask).astype(DTYPE)
-
-            # --- Ekman transport: real ~45 deg surface deflection of wind stress ---
-            ek_angle = np.radians(EKMAN_DEFLECTION_DEG) * hemisphere_sign
-            cs, sn = np.cos(ek_angle), np.sin(ek_angle)
-            ekman_u = (tau_u * cs + tau_v * sn) * ocean_mask
-            ekman_v = (-tau_u * sn + tau_v * cs) * ocean_mask
-
-            # --- wind-driven gyres: Stommel balance (friction + beta) ---
-            _, dtau_u_n = grad_en(tau_u)
-            dtau_v_e, _ = grad_en(tau_v)
-            curl_tau = (dtau_v_e - dtau_u_n).astype(DTYPE)
-            sverdrup_forcing = (curl_tau * ocean_mask).astype(DTYPE)
-            if ocean_mask.any():
-                lo, hi = np.percentile(sverdrup_forcing[ocean_mask], [1, 99])
-                sverdrup_forcing = np.clip(sverdrup_forcing, lo, hi)
-            psi = stommel_solve(sverdrup_forcing)          # Stommel gyre streamfunction
-            dpsi_e, dpsi_n = grad_en(psi)
-            gyre_u = (-dpsi_n * ocean_mask).astype(DTYPE)
-            gyre_v = ( dpsi_e * ocean_mask).astype(DTYPE)
-
-            current_u = (CURRENT_WIND_COUPLING * ekman_u + CURRENT_GYRE_COUPLING * gyre_u).astype(DTYPE)
-            current_v = (CURRENT_WIND_COUPLING * ekman_v + CURRENT_GYRE_COUPLING * gyre_v).astype(DTYPE)
-
-            # coastal deflection: currents run along coasts, not through them
-            for _ in range(max(1, CURRENT_RELAX_ITERATIONS // climate_passes)):
-                into_land = np.clip(current_u*coast_n_east_hat + current_v*coast_n_north_hat, 0, None) * coast_w
-                tangent_east  = -coast_n_north_hat * hemisphere_sign
-                tangent_north =  coast_n_east_hat  * hemisphere_sign
-                current_u = np.where(ocean_mask, current_u - into_land*coast_n_east_hat + into_land*tangent_east, 0.0).astype(DTYPE)
-                current_v = np.where(ocean_mask, current_v - into_land*coast_n_north_hat + into_land*tangent_north, 0.0).astype(DTYPE)
-            current_u = box_blur(current_u, 2)
-            current_v = box_blur(current_v, 2)
-
-            if ocean_mask.any():
-                cmag = np.sqrt(current_u**2 + current_v**2)
-                ccap = np.percentile(cmag[ocean_mask], 98) + 1e-9
-                current_u = (current_u / ccap).astype(DTYPE)
-                current_v = (current_v / ccap).astype(DTYPE)
-
-        T_sea_level_c = T_c  # pre-lapse, sea-level-equivalent temperature
-        del slope_norm, terrain_factor, dT_east, dT_north, advect_atmos, advect_ocean, stommel_solve
-        del pressure, u_g, v_g, tau_u, tau_v, ekman_u, ekman_v
-        del curl_tau, sverdrup_forcing, dpsi_e, dpsi_n, gyre_u, gyre_v
-
-    # ── Precipitation ────────────────────────────────────────────────
-    with progress.stage("Precipitation"):
-        P_lat = 0.5 + 0.5 * np.cos(6 * lat_grid)
-
-        ocean_img = Image.fromarray((ocean_mask * 255).astype(np.uint8))
-        coast_prox = np.array(ocean_img.filter(ImageFilter.GaussianBlur(radius=25))
-                              ).astype(DTYPE) / 255.0
-
-        wind_mag = np.sqrt(u*u + v*v) + 1e-9
-        u_hat = u / wind_mag
-        v_hat = v / wind_mag
-
-        upwind_ocean = np.zeros((H, W), dtype=DTYPE)
-        upwind_alt = np.zeros((H, W), dtype=DTYPE)
-        for d in (15, 30, 50, 75):
-            di = np.round(u_hat * d).astype(np.int32)
-            dj = -np.round(v_hat * d).astype(np.int32)
-            ii = (np.arange(W, dtype=np.int32)[None, :] + di) % W
-            jj = np.clip(np.arange(H, dtype=np.int32)[:, None] + dj, 0, H-1)
-            upwind_ocean += ocean_mask[jj, ii].astype(DTYPE)
-            upwind_alt += alt_above_sea_norm[jj, ii]
-        upwind_ocean /= 4.0
-        upwind_alt /= 4.0
-        del di, dj, ii, jj
-
-        windward_lift = np.clip(u_hat*grad_east + v_hat*grad_north, 0, None) * alt_above_sea_norm
-        rain_shadow = np.clip(1.0 - 1.4*upwind_alt, 0.15, 1.0)
-
-        precipitation = P_lat * (0.3 + 0.4*coast_prox + 0.3*upwind_ocean)
-        precipitation = precipitation * rain_shadow + 0.5*windward_lift
-        precipitation = np.clip(precipitation, 0, 1).astype(DTYPE)
-        del wind_mag, u_hat, v_hat, P_lat, windward_lift, rain_shadow
-        del upwind_ocean, upwind_alt, grad_east, grad_north
-        del coast_n_east_hat, coast_n_north_hat
+        climate_params = climate.ClimateParams(
+            passes=climate_passes,
+            omega=OMEGA,
+            coriolis_min=CORIOLIS_MIN,
+            cos_lat_min=COS_LAT_MIN,
+            solar_constant=SOLAR_CONSTANT,
+            olr_a=OLR_A,
+            olr_b=OLR_B,
+            ocean_albedo=OCEAN_ALBEDO,
+            land_albedo=LAND_ALBEDO,
+            ice_albedo=ICE_ALBEDO,
+            ice_onset_c=ICE_ONSET_C,
+            ice_transition_c=ICE_TRANSITION_C,
+            climate_diffusivity=CLIMATE_DIFFUSIVITY,
+            climate_pseudo_step=CLIMATE_PSEUDO_STEP,
+            climate_inner_ebm_steps=CLIMATE_INNER_EBM_STEPS,
+            lapse_rate_c_per_km=LAPSE_RATE_C_PER_KM,
+            max_elev_km=MAX_ELEV_KM,
+            temp_norm_min_c=TEMP_NORM_MIN_C,
+            temp_norm_max_c=TEMP_NORM_MAX_C,
+            advection_coupling_atmos=ADVECTION_COUPLING_ATMOS,
+            advection_coupling_ocean=ADVECTION_COUPLING_OCEAN,
+            eq_trade_band_deg=EQ_TRADE_BAND_DEG,
+            eq_trade_blend_deg=EQ_TRADE_BLEND_DEG,
+            trade_wind_speed=TRADE_WIND_SPEED,
+            wind_base_zonal=WIND_BASE_ZONAL,
+            wind_base_meridional=WIND_BASE_MERIDIONAL,
+            wind_pressure_weight=WIND_PRESSURE_WEIGHT,
+            wind_turbulence_amp=WIND_TURBULENCE_AMP,
+            wind_noise_freq=WIND_NOISE_FREQ,
+            wind_noise_octaves=WIND_NOISE_OCTAVES,
+            wind_noise_persistence=WIND_NOISE_PERSISTENCE,
+            wind_noise_lacunarity=WIND_NOISE_LACUNARITY,
+            hemisphere_smooth_deg=HEMISPHERE_SMOOTH_DEG,
+            pressure_coupling=PRESSURE_COUPLING,
+            friction_turn_deg=FRICTION_TURN_DEG,
+            friction_strength=FRICTION_STRENGTH,
+            orographic_blocking=OROGRAPHIC_BLOCKING,
+            orographic_deflection=OROGRAPHIC_DEFLECTION,
+            wind_orographic_smooth_radius=WIND_OROGRAPHIC_SMOOTH_RADIUS,
+            coast_smooth_sigma=10.0,
+            air_density=AIR_DENSITY,
+            wind_stress_cd=WIND_STRESS_CD,
+            ekman_deflection_deg=EKMAN_DEFLECTION_DEG,
+            stommel_friction_rad=STOMMEL_FRICTION_RAD,
+            stommel_max_coarse_width=STOMMEL_MAX_COARSE_WIDTH,
+            current_wind_coupling=CURRENT_WIND_COUPLING,
+            current_gyre_coupling=CURRENT_GYRE_COUPLING,
+            current_relax_iterations=CURRENT_RELAX_ITERATIONS,
+        )
+        climate_out = climate.run_climate(
+            {
+                "altitude": altitude,
+                "alt_above_sea_norm": alt_above_sea_norm,
+                "land_mask": land_mask,
+                "ocean_mask": ocean_mask,
+                "lat_1d": lat,
+                "lat_grid": lat_grid,
+                "metric_rows": metric_rows,
+                "coriolis_f": coriolis_f,
+                "insolation": insolation,
+                "px": px,
+                "py": py,
+                "pz": pz,
+                "fbm_fn": fbm_array,
+            },
+            climate_params,
+        )
+        T_sea_level_c = climate_out["t_sea_level_c"]
+        precipitation = climate_out["precipitation"]
+        u, v = climate_out["wind_u"], climate_out["wind_v"]
+        current_u, current_v = climate_out["current_u"], climate_out["current_v"]
+        coast_prox = climate_out["coast_prox"]
+        psi = climate_out["psi"]
+        climate_diagnostics = climate_out["diagnostics"]
+        del climate_out
 
     # ── Flow routing ─────────────────────────────────────────────────
     with progress.stage("Flow routing"):
@@ -1611,7 +1561,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         cols_e = (cols2d + 1) % W
         cols_w = (cols2d - 1) % W
         half_ = W // 2
-        # cross-pole neighbours: the cell "north" of row 0 is row 0 on the far meridian
         rows_n = np.where(rows2d == 0, 0, rows2d - 1)
         sh_n = np.where(rows2d == 0, half_, 0)
         rows_s = np.where(rows2d == H - 1, H - 1, rows2d + 1)
@@ -1619,7 +1568,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         cols_n, cols_ne, cols_nw = (cols2d + sh_n) % W, (cols_e + sh_n) % W, (cols_w + sh_n) % W
         cols_s, cols_se, cols_sw = (cols2d + sh_s) % W, (cols_e + sh_s) % W, (cols_w + sh_s) % W
 
-        # physical neighbour distances on the sphere (E-W shrinks as cos(lat))
         d_ew = (np.maximum(np.cos(lat.astype(np.float64)), COS_LAT_MIN) * (2 * np.pi / W))[:, None]
         d_ns = np.pi / H
         d_diag = np.sqrt(d_ew ** 2 + d_ns ** 2)
@@ -1630,7 +1578,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             (rows_s, cols_se, d_diag), (rows_s, cols_sw, d_diag),
         ]
 
-        best_slope = np.zeros((H, W), dtype=np.float64)   # steepest descent, distance-weighted
+        best_slope = np.zeros((H, W), dtype=np.float64)
         best_row = rows2d.copy()
         best_col = cols2d.copy()
         for rr, cc, dist in directions:
@@ -1663,7 +1611,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         del order
 
         accum_2d = acc.reshape(H, W).astype(DTYPE)
-
         river_thresh = np.percentile(acc[land_flat], RIVER_PERCENTILE) if land_flat.any() else np.inf
         river_mask = land_mask & (accum_2d > river_thresh)
 
@@ -1677,7 +1624,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             lake_accum_thresh = np.percentile(acc[land_flat], LAKE_MIN_ACCUM_PERCENTILE)
             qualifying = sink_indices[sink_accum > lake_accum_thresh]
             qualifying = qualifying[np.argsort(-acc[qualifying])][:MAX_LAKES]
-
             for seed_idx in qualifying:
                 level = alt_flat[seed_idx] + LAKE_BASE_DEPTH + LAKE_ACCUM_SCALE * np.log1p(acc[seed_idx])
                 visited = {int(seed_idx)}
@@ -1701,7 +1647,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                 if not touches_coast:
                     for i in visited:
                         lake_mask[i] = True
-
         lake_mask = lake_mask.reshape(H, W)
         river_mask = river_mask & ~lake_mask
 
@@ -1723,21 +1668,15 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         alt_above_sea_norm = (alt_above_sea / (max_land_alt - sea_level + 1e-9)).astype(DTYPE)
 
     # ── Temperature (lapse) ──────────────────────────────────────────
-    # Apply the real atmospheric lapse rate to the converged sea-level
-    # temperature field using the FINAL post-erosion elevation, then
-    # normalize for the biome thresholds below.
     with progress.stage("Temperature (lapse)"):
-        elevation_km = (alt_above_sea_norm * MAX_ELEV_KM * land_mask).astype(DTYPE)
-        temperature_c = (T_sea_level_c - LAPSE_RATE_C_PER_KM * elevation_km).astype(DTYPE)
-        # Fixed absolute scale (not min-max): a cold planet and a warm planet no
-        # longer produce the same biome map. 0.15/0.30/0.45/0.65 == -15/-5/5/18 C.
-        temperature = np.clip((temperature_c - TEMP_NORM_MIN_C) / (TEMP_NORM_MAX_C - TEMP_NORM_MIN_C), 0, 1).astype(DTYPE)
-        del elevation_km, temperature_c
+        temperature_c, temperature = climate.apply_lapse_rate(
+            T_sea_level_c, alt_above_sea_norm, land_mask, climate_params
+        )
+        del temperature_c
 
     # ── Biomes ───────────────────────────────────────────────────────
     with progress.stage("Biomes"):
         biome_img = np.zeros((H, W, 3), dtype=np.uint8)
-
         depth = np.clip((sea_level - altitude) / (sea_level - altitude.min() + 1e-9), 0, 1)
         biome_img[..., 0] = np.where(ocean_mask, (5  * (1 - depth)).astype(np.uint8), 0)
         biome_img[..., 1] = np.where(ocean_mask, (40 * (1 - depth)).astype(np.uint8), 0)
@@ -1748,7 +1687,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         P = precipitation
 
         biome_img[land] = (230, 200, 130)
-
         m = land & (T < 0.15);                        biome_img[m] = (240, 240, 255)
         m = land & (T >= 0.15) & (T < 0.30);          biome_img[m] = (170, 170, 150)
 
@@ -1772,7 +1710,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         river_color = np.array([30, 90, 170])
         blend = (river_strength[..., None] * 0.6 + 0.4)
         biome_img[river_mask] = (biome_img[river_mask] * (1 - blend[river_mask]) +
-                                  river_color * blend[river_mask]).astype(np.uint8)
+                                 river_color * blend[river_mask]).astype(np.uint8)
 
     # ── Render outputs ───────────────────────────────────────────────
     with progress.stage("Render outputs"):
@@ -1781,7 +1719,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         def emit(path):
             written.append(path)
 
-        # ── Optional mask outputs (nearest-neighbour reprojected later) ──
         if cfg.output_land_mask:
             lm_path = f"{p}_00_land_mask.png"
             Image.fromarray(np.where(land_mask, 255, 0).astype(np.uint8)).save(lm_path)
@@ -1834,7 +1771,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         Image.fromarray((volcanic_display * 255).astype(np.uint8)).save(f"{p}_13_volcanism.png")
         emit(f"{p}_13_volcanism.png")
 
-    # ── GLB export (optional) ──────────────────────────────────────────
+    # ── GLB export (optional) ────────────────────────────────────────
     if cfg.output_glb:
         with progress.stage("GLB export"):
             depth_norm = np.clip((sea_level - altitude) / (sea_level - altitude.min() + 1e-9), 0, 1)
@@ -1871,7 +1808,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
 
             p = output_prefix
 
-            # Gold
             gold_vein   = norm01(convergent * (0.5 + 0.5 * volcanic_pos))
             gold_placer = norm01(accum_log * erosion_pos)
             gold_score  = np.clip(0.70 * gold_vein + 0.55 * gold_placer, 0, 1) * land_mask
@@ -1879,19 +1815,16 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             save_gray(gold_score, f"{p}_15_gold.png"); written.append(f"{p}_15_gold.png")
             del gold_placer, gold_vein, gold_score
 
-            # Silver
             silver_score = np.clip(0.85 * norm01(convergent) + 0.35 * volcanic_pos, 0, 1) * land_mask
             silver_deposits = pick_deposits(silver_score, land_mask, 97.0)
             save_gray(silver_score, f"{p}_16_silver.png"); written.append(f"{p}_16_silver.png")
             del silver_score
 
-            # Platinum
             platinum_score = (volcanic_pos * (0.4 + 0.6 * stable_int)).astype(DTYPE) * land_mask
             platinum_deposits = pick_deposits(platinum_score, land_mask, 99.5)
             save_gray(platinum_score, f"{p}_17_platinum.png"); written.append(f"{p}_17_platinum.png")
             del platinum_score
 
-            # Iron
             iron_bif      = flatness * stable_int * land_mask
             iron_magmatic = 0.60 * volcanic_pos * land_mask
             iron_score    = np.clip(iron_bif + iron_magmatic, 0, 1) * land_mask
@@ -1899,14 +1832,12 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             save_gray(iron_score, f"{p}_18_iron.png"); written.append(f"{p}_18_iron.png")
             del iron_bif, iron_magmatic, iron_score
 
-            # Coal
             temp_band  = np.clip(1.0 - np.abs(temperature - 0.45) * 2.2, 0, 1).astype(DTYPE)
             coal_score = (temp_band * norm01(precipitation) * flatness * low_elev) * land_mask
             coal_deposits = pick_deposits(coal_score, land_mask, 97.0)
             save_gray(coal_score, f"{p}_19_coal.png"); written.append(f"{p}_19_coal.png")
             del temp_band, coal_score
 
-            # Oil / Gas
             oil_onshore  = coast_norm * flatness * stable_int * land_mask
             oil_offshore = coast_norm * flatness * ocean_mask * 0.70
             oil_score    = np.clip(oil_onshore + oil_offshore, 0, 1)
@@ -1915,7 +1846,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             save_gray(oil_score, f"{p}_20_oil_gas.png"); written.append(f"{p}_20_oil_gas.png")
             del oil_onshore, oil_offshore, oil_score
 
-            # Bauxite
             tropical = np.clip((temperature - 0.65) / 0.35, 0, 1).astype(DTYPE)
             wet      = np.clip((precipitation - 0.6) / 0.4, 0, 1).astype(DTYPE)
             bauxite_score = (tropical * wet * flatness) * land_mask
@@ -1932,16 +1862,13 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                 ("Oil/Gas",  ( 95,  65,  35), oil_deposits),
                 ("Bauxite",  (230, 130,  65), bauxite_deposits),
             ]
-
             del slope_flat, flatness, convergent, volcanic_pos, accum_log
             del erosion_pos, coast_norm, stable_int, low_elev
 
-        # ── Combined resource overlay ───────────────────────────────
         with progress.stage("Resource overlay"):
             resource_img = (combined.astype(np.float32) * 0.55).astype(np.uint8)
             for _name, _color, _mask in resource_layers:
                 resource_img[_mask] = _color
-
             add_resource_legend(resource_img,
                                 [(n, col) for n, col, _ in resource_layers],
                                 f"{output_prefix}_22_resources.png")
@@ -1969,13 +1896,12 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                 with open(fj, "w") as f:
                     json.dump(dict(seed=int(seed), centers=fauna_centers), f, indent=1)
                 written.append(fj)
-                # animals are one more resource for the geopolitics layer
                 resource_layers = list(resource_layers) + fauna_layers
             del biome_id, river_near
     else:
         progress.skip()
 
-# ── Geopolitical agent-based layer (optional; lives in geopolitics.py) ──
+    # ── Geopolitical agent-based layer (optional; lives in geopolitics.py) ──
     if cfg.enable_geopolitics:
         import types
         import geopolitics
@@ -1997,78 +1923,79 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     diurnal_pngs = []
 
     if run_weather:
-        import diurnal_weather as dw
-        doy = dw.parse_day_of_year(cfg.civil_date)
-        target_hour = 12.0 if cfg.civil_hour is None else float(cfg.civil_hour)
+        with progress.stage("Diurnal weather"):
+            import diurnal_weather as dw
+            doy = dw.parse_day_of_year(cfg.civil_date)
+            target_hour = 12.0 if cfg.civil_hour is None else float(cfg.civil_hour)
 
-        atm_w = W if cfg.weather_width <= 0 else min(W, int(cfg.weather_width))
-        solver = dw.DiurnalWeatherSolver(
-            alt_above_sea_norm, land_mask, temperature, precipitation,
-            u, v, max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg, atm_w=atm_w
-        )
+            atm_w = W if cfg.weather_width <= 0 else min(W, int(cfg.weather_width))
+            solver = dw.DiurnalWeatherSolver(
+                alt_above_sea_norm, land_mask, temperature, precipitation,
+                u, v, max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg, atm_w=atm_w
+            )
 
-        # Phase-aligned spin-up so the clock lands right on target_hour for any spin-up duration
-        spinup_steps = max(1, int(round(max(0.0, float(cfg.weather_spinup_hours)) * 4.0)))
-        cloud_frac = np.zeros((solver.atm_h, solver.atm_w), dtype=np.float32)
-        for step_i in range(spinup_steps):
-            h_sim = (target_hour - (spinup_steps - step_i) * 0.25) % 24.0
-            cloud_frac = solver.step(doy, h_sim, dt=900.0)
+            spinup_steps = max(1, int(round(max(0.0, float(cfg.weather_spinup_hours)) * 4.0)))
+            cloud_frac = np.zeros((solver.atm_h, solver.atm_w), dtype=np.float32)
+            for step_i in range(spinup_steps):
+                h_sim = (target_hour - (spinup_steps - step_i) * 0.25) % 24.0
+                cloud_frac = solver.step(doy, h_sim, dt=900.0)
 
-        cloud_hi_u8 = np.asarray(
-            Image.fromarray((cloud_frac * 255).astype(np.uint8)).resize((W, H), Image.Resampling.BILINEAR)
-        )
-        cloud_path = f"{output_prefix}_23_clouds.png"
-        Image.fromarray(cloud_hi_u8).save(cloud_path)
-        written.append(cloud_path)
-        del cloud_hi_u8
+            cloud_hi_u8 = np.asarray(
+                Image.fromarray((cloud_frac * 255).astype(np.uint8)).resize((W, H), Image.Resampling.BILINEAR)
+            )
+            cloud_path = f"{output_prefix}_23_clouds.png"
+            Image.fromarray(cloud_hi_u8).save(cloud_path)
+            written.append(cloud_path)
+            del cloud_hi_u8
 
-        if diurnal_n > 0:
-            substeps_per_frame = max(1, int(round(96 / diurnal_n)))
-            for f_idx in range(diurnal_n):
-                h_frame = (target_hour + f_idx * (24.0 / diurnal_n)) % 24.0
-                for s_i in range(substeps_per_frame):
-                    cloud_frac = solver.step(doy, (h_frame + s_i * 0.25) % 24.0, dt=900.0)
+            if diurnal_n > 0:
+                substeps_per_frame = max(1, int(round(96 / diurnal_n)))
+                for f_idx in range(diurnal_n):
+                    h_frame = (target_hour + f_idx * (24.0 / diurnal_n)) % 24.0
+                    for s_i in range(substeps_per_frame):
+                        cloud_frac = solver.step(doy, (h_frame + s_i * 0.25) % 24.0, dt=900.0)
+                    sat_rgb = dw.render_satellite_frame(
+                        combined, alt_above_sea_norm, doy, h_frame, cloud_frac,
+                        max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg
+                    )
+                    frame_path = f"{output_prefix}_24_diurnal_{f_idx:02d}.png"
+                    Image.fromarray(sat_rgb).save(frame_path)
+                    written.append(frame_path)
+                    diurnal_pngs.append(frame_path)
+                    del sat_rgb
+            else:
                 sat_rgb = dw.render_satellite_frame(
-                    combined, alt_above_sea_norm, doy, h_frame, cloud_frac,
+                    combined, alt_above_sea_norm, doy, target_hour, cloud_frac,
                     max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg
                 )
-                frame_path = f"{output_prefix}_24_diurnal_{f_idx:02d}.png"
-                Image.fromarray(sat_rgb).save(frame_path)
-                written.append(frame_path)
-                diurnal_pngs.append(frame_path)
+                sat_path = f"{output_prefix}_24_satellite.png"
+                Image.fromarray(sat_rgb).save(sat_path)
+                written.append(sat_path)
                 del sat_rgb
-        else:
-            sat_rgb = dw.render_satellite_frame(
-                combined, alt_above_sea_norm, doy, target_hour, cloud_frac,
-                max_elev_km=MAX_ELEV_KM, axial_tilt_deg=tilt_deg
-            )
-            sat_path = f"{output_prefix}_24_satellite.png"
-            Image.fromarray(sat_rgb).save(sat_path)
-            written.append(sat_path)
-            del sat_rgb
+    else:
+        progress.skip()
 
-    # ── Free heavy 32MP physics arrays before reprojection (prevents 8K OOM) ──
+    # ── Free heavy physics arrays before reprojection ────────────────
     import gc
     del (altitude, altitude_pre_erosion, alt_above_sea, alt_above_sea_norm, alt_norm, shade,
          plate_id, px, py, pz, east_x, east_y, north_x, north_y, north_z,
          cos_lat, sin_lat, cos_lon, sin_lon, lon_grid, lat_grid, coriolis_f,
-         temperature, T_sea_level_c, precipitation, insolation, absorbed_forcing,
-         u, v, current_u, current_v, psi, hemisphere_sign, base_u, base_v,
-         coast_w, albedo_base, eq_weight, trade_u, trade_v, outside_eq,
-         wind_noise, wind_noise_v, slope_dir_e, slope_dir_n,
+         temperature, T_sea_level_c, precipitation, insolation,
+         u, v, current_u, current_v, psi,
          erosion_amount, erosion_delta, volcanic_field, stress_smooth,
          accum_2d, accum, target_2d, target, alt_flat, land_flat, precip_flat, flat_ids,
          coast_prox, river_mask, lake_mask, land_mask, ocean_mask,
          biome_img, combined, hydro_img, volcanic_display, depth, river_strength, blend)
-    gc.collect()
+    if not cfg.dev_skip_gc:
+        gc.collect()
 
-    # ── Projection args (shared by all projection calls) ─────────────
+    # ── Projection args ──────────────────────────────────────────────
     proj_kwargs: Dict[str, Any] = {}
     if cfg.projection == "orthographic":
         proj_kwargs["center_lat"] = cfg.ortho_center_lat
         proj_kwargs["center_lon"] = cfg.ortho_center_lon
 
-    # ── Reprojection / graticule (single-pass precomputed geometry) ──
+    # ── Reprojection / graticule ─────────────────────────────────────
     needs_reprojection = (cfg.projection != "equirectangular")
     needs_graticule    = (cfg.graticule_deg > 0)
 
@@ -2076,7 +2003,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         stage_name = (f"Reproject → {cfg.projection}" if needs_reprojection
                       else f"Graticule ({cfg.graticule_deg:g}\u00b0)")
         with progress.stage(stage_name):
-            # Precompute geometry exactly once.
             if needs_reprojection:
                 pre_bilinear = precompute_reprojection(
                     cfg.projection, W, H, W, nearest=False, **proj_kwargs)
@@ -2090,16 +2016,12 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                 pre_bilinear = pre_nearest = None
                 lon_g, lat_g, valid = _grid_equirect(W, H)
 
-            # Precompute graticule masks + labels exactly once.
             if needs_graticule:
                 grat_mask, grat_labels = precompute_graticule(
                     lon_g, lat_g, valid, cfg.graticule_deg)
             else:
                 grat_mask = grat_labels = None
 
-            # Apply to each file. Only raster PNGs go through reprojection —
-            # non-image outputs (the .glb mesh, the geopolitics history .txt)
-            # are already in their final, projection-independent form.
             for path in list(written):
                 if not os.path.isfile(path) or not path.lower().endswith(".png"):
                     continue
@@ -2116,7 +2038,6 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
                     out_img = overlay_graticule(out_img, grat_mask, grat_labels)
                 out_img.save(path)
 
-            # Free big geometry arrays we no longer need.
             del lon_g, lat_g, valid
     else:
         progress.skip()
@@ -2130,7 +2051,7 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
     else:
         progress.skip()
 
-    # ── Polished map (built from the already-projected combined map) ─
+    # ── Polished map ─────────────────────────────────────────────────
     if cfg.gen_polished:
         with progress.stage("Polished map"):
             combined_path = f"{output_prefix}_09_combined.png"
@@ -2155,10 +2076,18 @@ def generate_planet(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
             duration=120, loop=0, optimize=True
         )
         written.append(gif_path)
+
+    if cfg.dev_dump_config:
+        cfg_path = f"{output_prefix}_config.json"
+        with open(cfg_path, "w") as f:
+            f.write(cfg.to_json())
+        written.append(cfg_path)
+
     progress.finish()
     return {
         "seed": seed,
         "geo_ledger": geo_ledger,
+        "climate_diagnostics": climate_diagnostics,
         "geologic_age_myr": age_myr,
         "fauna_centers": fauna_centers,
         "runtime": progress.timings,
@@ -2215,14 +2144,14 @@ def make_polished_map(combined_rgb, path, projection="equirectangular"):
     panel_h = int(pad*2 + title_size + 6 + line_h*len(legend_entries))
     px0, py0 = pad, Hp - panel_h - pad
     draw.rounded_rectangle([px0, py0, px0+panel_w, py0+panel_h],
-                            radius=int(8*s), fill=(15, 15, 20, 190))
+                           radius=int(8*s), fill=(15, 15, 20, 190))
 
     ty = py0 + pad
     draw.text((px0+pad, ty), "Biomes", font=font_bold, fill=(255, 255, 255, 255))
     ty += title_size + 8
     for label, color in legend_entries:
         draw.rectangle([px0+pad, ty, px0+pad+swatch, ty+swatch],
-                        fill=(*color, 255), outline=(255, 255, 255, 120))
+                       fill=(*color, 255), outline=(255, 255, 255, 120))
         draw.text((px0+pad*2+swatch, ty-int(2*s)), label, font=font, fill=(235, 235, 235, 255))
         ty += line_h
 
@@ -2294,7 +2223,7 @@ def add_resource_legend(img_rgb, entries, path, title="Mineral resources"):
 
     px0, py0 = Wp - panel_w - pad, pad
     draw.rounded_rectangle([px0, py0, px0 + panel_w, py0 + panel_h],
-                            radius=int(8 * s), fill=(15, 15, 20, 215))
+                           radius=int(8 * s), fill=(15, 15, 20, 215))
 
     ty = py0 + pad
     draw.text((px0 + pad, ty), title,
@@ -2302,7 +2231,7 @@ def add_resource_legend(img_rgb, entries, path, title="Mineral resources"):
     ty += title_size + 8
     for label, color in entries:
         draw.rectangle([px0 + pad, ty, px0 + pad + swatch, ty + swatch],
-                        fill=(*color, 255), outline=(255, 255, 255, 130))
+                       fill=(*color, 255), outline=(255, 255, 255, 130))
         draw.text((px0 + pad * 2 + swatch, ty - int(2 * s)),
                   label, font=font, fill=(235, 235, 235, 255))
         ty += line_h
@@ -2315,28 +2244,15 @@ def add_resource_legend(img_rgb, entries, path, title="Mineral resources"):
 # ═══════════════════════════════════════════════════════════════════════
 
 def export_glb(relief_norm, texture_rgb, out_path,
-                lon_segments=360, lat_segments=180, relief_scale=0.045):
-    """Build a real UV sphere, displace it by the planet's own elevation
-    field (land raised, ocean basins sunk), texture it with the rendered
-    biome map, and export a glTF-binary (.glb) file.
-
-    `relief_norm` is an (H, W) array in [-1, 1]: negative = below sea
-    level (ocean depth), positive = above sea level (land height), in
-    the SAME lon/lat layout as `texture_rgb` (equirectangular, row 0 =
-    north pole). Bilinear-sampled onto the mesh's own (independent)
-    vertex grid, so mesh density and source-map resolution are decoupled.
-    """
+               lon_segments=360, lat_segments=180, relief_scale=0.045):
     H_src, W_src = relief_norm.shape
-
     n_lat, n_lon = lat_segments, lon_segments
     lat = np.linspace(np.pi/2, -np.pi/2, n_lat + 1)
     lon = np.linspace(-np.pi, np.pi, n_lon + 1)
     lat_g, lon_g = np.meshgrid(lat, lon, indexing='ij')
 
-    # Sample the planet's own elevation field onto the mesh vertices
-    # (bilinear, wrapping in longitude) — real terrain, not a placeholder.
     fx = (lon_g + np.pi) / (2 * np.pi) * W_src
-    fy = np.clip((np.pi/2 - lat_g) / np.pi * H_src - 0.5, 0, H_src - 1)   # cell-centred source rows
+    fy = np.clip((np.pi/2 - lat_g) / np.pi * H_src - 0.5, 0, H_src - 1)
     x0 = np.floor(fx).astype(np.int32) % W_src
     x1 = (x0 + 1) % W_src
     y0 = np.clip(np.floor(fy).astype(np.int32), 0, H_src - 1)
@@ -2348,8 +2264,8 @@ def export_glb(relief_norm, texture_rgb, out_path,
     relief = (r00*(1-tx)*(1-ty) + r10*tx*(1-ty) +
               r01*(1-tx)*ty + r11*tx*ty).astype(np.float32)
 
-    relief[0, :] = relief[0, :].mean()      # every vertex of a pole row is the same point:
-    relief[-1, :] = relief[-1, :].mean()    # give them one height (no spiky poles)
+    relief[0, :] = relief[0, :].mean()
+    relief[-1, :] = relief[-1, :].mean()
     radius = 1.0 + relief * relief_scale
     cos_lat, sin_lat = np.cos(lat_g), np.sin(lat_g)
     x = radius * cos_lat * np.cos(lon_g)
@@ -2370,13 +2286,12 @@ def export_glb(relief_norm, texture_rgb, out_path,
     faces = np.empty((n_lat * n_lon * 2, 3), dtype=np.int64)
     faces[0::2] = np.stack([a, c, b], axis=-1)
     faces[1::2] = np.stack([b, c, d], axis=-1)
-    keep = np.ones(len(faces), dtype=bool)          # drop zero-area pole triangles
-    keep[0:2 * n_lon:2] = False                     # north row: (a, c, b) has a == b in space
-    keep[2 * n_lon * (n_lat - 1) + 1::2] = False    # south row: (b, c, d) has c == d in space
+    keep = np.ones(len(faces), dtype=bool)
+    keep[0:2 * n_lon:2] = False
+    keep[2 * n_lon * (n_lat - 1) + 1::2] = False
     faces = faces[keep]
 
     mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
-
     tex_img = Image.fromarray(texture_rgb).convert("RGB")
     material = trimesh.visual.material.PBRMaterial(
         baseColorTexture=tex_img, metallicFactor=0.0, roughnessFactor=0.95)
@@ -2431,7 +2346,10 @@ class PlanetTUI:
         print()
         print(c("╔══════════════════════════════════════════════════════════════╗", Color.BR_CYAN))
         print(c("║", Color.BR_CYAN) + c("            P R O C E D U R A L   P L A N E T               ", Color.BOLD, Color.WHITE) + c("║", Color.BR_CYAN))
-        print(c("║", Color.BR_CYAN) + c("                     Generator  ·  TUI                        ", Color.GREY) + c("║", Color.BR_CYAN))
+        if self.cfg.dev_mode:
+            print(c("║", Color.BR_CYAN) + c("              Generator  ·  TUI  ", Color.GREY) + c("[DEV MODE]", Color.BOLD, Color.YELLOW) + c("                  ", Color.GREY) + c("║", Color.BR_CYAN))
+        else:
+            print(c("║", Color.BR_CYAN) + c("                     Generator  ·  TUI                        ", Color.GREY) + c("║", Color.BR_CYAN))
         print(c("╚══════════════════════════════════════════════════════════════╝", Color.BR_CYAN))
         print()
 
@@ -2446,6 +2364,12 @@ class PlanetTUI:
         print(f"   {c('[G]', Color.GREEN)} Generate planet with current settings")
         print(f"   {c('[E]', Color.CYAN)} Edit configuration")
         print(f"   {c('[P]', Color.CYAN)} Choose preset")
+        if self.cfg.dev_mode:
+            ov = len(get_tuning_overrides())
+            tag = f" ({ov} overrides)" if ov else ""
+            print(f"   {c('[D]', Color.YELLOW)} Developer workbench{c(tag, Color.GREY)}")
+        else:
+            print(f"   {c('[D]', Color.GREY)} Toggle developer mode (currently off)")
         print(f"   {c('[L]', Color.CYAN)} Load configuration from JSON")
         print(f"   {c('[S]', Color.CYAN)} Save configuration to JSON")
         print(f"   {c('[H]', Color.CYAN)} Help")
@@ -2496,14 +2420,33 @@ class PlanetTUI:
                 gt_disp = "off (the seed's present)"
             print(f"  18. Geologic time             : {gt_disp}")
             print(f"  19. Tameable animals          : {'yes' if self.cfg.gen_fauna else 'no'}")
-            print(f"  20. Back to main menu")
+            dev_state = c("ON", Color.YELLOW, Color.BOLD) if self.cfg.dev_mode else c("off", Color.GREY)
+            print(f"  20. Developer mode            : {dev_state}")
+            if self.cfg.dev_mode:
+                dw_on = (self.cfg.enable_weather or self.cfg.diurnal_frames > 0
+                         or self.cfg.civil_date is not None or self.cfg.civil_hour is not None)
+                if dw_on:
+                    w_lbl = "full W" if self.cfg.weather_width <= 0 else f"{self.cfg.weather_width}px"
+                    dw_disp = (f"yes (date={self.cfg.civil_date or 'auto'}, "
+                               f"hr={12.0 if self.cfg.civil_hour is None else self.cfg.civil_hour:g}, "
+                               f"frames={self.cfg.diurnal_frames}, {w_lbl}, "
+                               f"spinup={self.cfg.weather_spinup_hours:g}h)")
+                else:
+                    dw_disp = "no"
+                print(f"  21. {c('[DEV]', Color.YELLOW)} Diurnal weather     : {dw_disp}")
+                print(f"  22. {c('[DEV]', Color.YELLOW)} Open Developer Workbench")
+                print(f"  23. Back to main menu")
+            else:
+                print(f"  21. Back to main menu")
             print()
             choice = input(c("  > ", Color.BOLD)).strip().lower()
             try:
                 self._edit_choice(choice)
             except (EOFError, KeyboardInterrupt):
                 return
-            if choice in ("20", "b", "back", ""):
+            if self.cfg.dev_mode and choice in ("23", "b", "back", ""):
+                return
+            if not self.cfg.dev_mode and choice in ("21", "b", "back", ""):
                 return
 
     def _edit_choice(self, choice):
@@ -2515,19 +2458,19 @@ class PlanetTUI:
                 print(f"    {marker} {name:<7} {p['W']:>5} x {p['H']:<5}  {c(p['description'], Color.GREY)}")
             print()
             w = self._prompt("Width  (pixels)", default=c_.W, cast=int,
-                             validator=lambda v: 128 <= v <= 8192)
+                             validator=lambda v: (128 <= v <= 16384) if c_.dev_mode else (128 <= v <= 8192))
             h = self._prompt("Height (pixels)", default=c_.H, cast=int,
-                             validator=lambda v: 64 <= v <= 4096)
+                             validator=lambda v: (64 <= v <= 8192) if c_.dev_mode else (64 <= v <= 4096))
             c_.W, c_.H = w, h
         elif choice == "2":
             raw = input(f"  Seed (blank = random) [{'' if c_.seed is None else c_.seed}]: ").strip()
             c_.seed = None if raw == "" else int(raw)
         elif choice == "3":
             c_.num_plates = self._prompt("Number of plates", default=c_.num_plates,
-                                          cast=int, validator=lambda v: 2 <= v <= 40)
+                                         cast=int, validator=lambda v: 2 <= v <= (120 if c_.dev_mode else 40))
         elif choice == "4":
             c_.tilt_deg = self._prompt("Axial tilt (0–90°)", default=c_.tilt_deg,
-                                        cast=float, validator=lambda v: 0 <= v <= 90)
+                                       cast=float, validator=lambda v: 0 <= v <= 90)
         elif choice == "5":
             print("    Options: equinox / summer_solstice / winter_solstice")
             s = self._prompt("Season", default=c_.season)
@@ -2537,8 +2480,8 @@ class PlanetTUI:
                 print(c("  ✗ unknown season, leaving unchanged", Color.RED))
         elif choice == "6":
             c_.land_fraction = self._prompt("Land fraction (0.05–0.95)",
-                                             default=c_.land_fraction, cast=float,
-                                             validator=lambda v: 0.05 <= v <= 0.95)
+                                            default=c_.land_fraction, cast=float,
+                                            validator=lambda v: 0.05 <= v <= 0.95)
         elif choice == "7":
             c_.output_prefix = self._prompt("Output prefix", default=c_.output_prefix)
         elif choice == "8":
@@ -2568,14 +2511,11 @@ class PlanetTUI:
                 default=c_.graticule_deg, cast=float,
                 validator=lambda v: 0 <= v <= 90)
         elif choice == "12":
-            c_.output_latlon = self._yesno("Write lat/lon .npz?",
-                                           default=c_.output_latlon)
+            c_.output_latlon = self._yesno("Write lat/lon .npz?", default=c_.output_latlon)
         elif choice == "13":
-            c_.output_land_mask = self._yesno("Write land mask PNG?",
-                                              default=c_.output_land_mask)
+            c_.output_land_mask = self._yesno("Write land mask PNG?", default=c_.output_land_mask)
         elif choice == "14":
-            c_.output_ocean_mask = self._yesno("Write ocean mask PNG?",
-                                               default=c_.output_ocean_mask)
+            c_.output_ocean_mask = self._yesno("Write ocean mask PNG?", default=c_.output_ocean_mask)
         elif choice == "15":
             c_.output_glb = self._yesno("Export a textured, elevation-displaced .glb mesh?",
                                         default=c_.output_glb)
@@ -2609,7 +2549,6 @@ class PlanetTUI:
                 c_.geo_years_per_turn = self._prompt(
                     "  Years per simulation turn", default=c_.geo_years_per_turn,
                     cast=int, validator=lambda v: 1 <= v <= 500)
-
         elif choice == "17":
             c_.climate_passes = self._prompt(
                 "Climate passes (coupled temperature/wind/current iterations; 5 = default)",
@@ -2628,9 +2567,9 @@ class PlanetTUI:
             if self._yesno("Render a time-lapse (several frames + animated GIF)?",
                            default=c_.timelapse_frames > 0):
                 c_.timelapse_frames = self._prompt("  Number of frames", default=c_.timelapse_frames or 8,
-                                                    cast=int, validator=lambda v: 2 <= v <= 200)
+                                                   cast=int, validator=lambda v: 2 <= v <= 200)
                 c_.timelapse_step_myr = self._prompt("  Myr between frames", default=c_.timelapse_step_myr,
-                                                      cast=float, validator=lambda v: v != 0)
+                                                     cast=float, validator=lambda v: v != 0)
                 if c_.geo_age_myr is None:
                     c_.geo_age_myr = 0.0
             else:
@@ -2638,6 +2577,296 @@ class PlanetTUI:
         elif choice == "19":
             c_.gen_fauna = self._yesno("Seed tameable animals (horses, cattle, camels, ...) as a resource?",
                                        default=c_.gen_fauna)
+        elif choice == "20":
+            c_.dev_mode = not c_.dev_mode
+            state = "enabled" if c_.dev_mode else "disabled"
+            print(c(f"\n  ✓ Developer mode {state}", Color.YELLOW if c_.dev_mode else Color.GREY))
+            time.sleep(0.5)
+        elif choice == "21" and c_.dev_mode:
+            self._edit_diurnal_weather()
+        elif choice == "22" and c_.dev_mode:
+            self.dev_menu()
+
+    # -- developer mode screens -----------------------------------------
+    def _edit_diurnal_weather(self):
+        c_ = self.cfg
+        clear_screen()
+        self.banner()
+        print(c("  [DEV] Diurnal Weather & Clouds", Color.BOLD, Color.YELLOW))
+        print(c("  Configures diurnal_weather.py — runs after geopolitics/render.", Color.GREY))
+        print()
+        c_.enable_weather = self._yesno(
+            "Enable prognostic diurnal weather & clouds?",
+            default=c_.enable_weather)
+        raw_date = input(
+            f"  Calendar date MM-DD or DOY 1-365 (blank = auto) [{c_.civil_date or ''}]: "
+        ).strip()
+        if raw_date != "":
+            c_.civil_date = raw_date
+        else:
+            c_.civil_date = None
+        raw_hr = input(
+            f"  Prime-meridian solar hour 0-24 (blank = 12.0) [{'' if c_.civil_hour is None else c_.civil_hour}]: "
+        ).strip()
+        if raw_hr == "":
+            c_.civil_hour = None
+        else:
+            try:
+                hr_val = float(raw_hr)
+                if 0.0 <= hr_val <= 24.0:
+                    c_.civil_hour = hr_val
+                else:
+                    print(c("  ✗ expected 0–24, leaving unchanged", Color.RED))
+            except ValueError:
+                print(c("  ✗ expected a number, leaving unchanged", Color.RED))
+        c_.diurnal_frames = self._prompt(
+            "  Diurnal timelapse frames across 24h (0 = single snapshot)",
+            default=c_.diurnal_frames, cast=int,
+            validator=lambda v: 0 <= v <= 200)
+        c_.weather_width = self._prompt(
+            "  Atmospheric solver width in px (0 = full map width W)",
+            default=c_.weather_width, cast=int,
+            validator=lambda v: v == 0 or 128 <= v <= 16384)
+        c_.weather_spinup_hours = self._prompt(
+            "  Spin-up duration in simulated hours before render",
+            default=c_.weather_spinup_hours, cast=float,
+            validator=lambda v: 0.0 <= v <= 720.0)
+        print(c("\n  ✓ Diurnal weather settings updated", Color.GREEN))
+        time.sleep(0.5)
+
+    def _edit_tuning_group(self, group_name: str, keys: List[str]):
+        g = globals()
+        while True:
+            clear_screen()
+            self.banner()
+            print(c(f"  [DEV] Tuning Constants — {group_name}", Color.BOLD, Color.YELLOW))
+            print(c("  Enter a line number to edit, 'r' to reset group, or 'b' to go back.", Color.GREY))
+            print()
+            for i, k in enumerate(keys, 1):
+                cur = g[k]
+                default = _DEFAULT_TUNING[k]
+                changed = cur != default
+                mark = c("*", Color.YELLOW, Color.BOLD) if changed else " "
+                val_str = c(f"{cur!r}", Color.YELLOW if changed else Color.WHITE)
+                def_str = c(f"(default {default!r})", Color.GREY)
+                print(f"  {i:2d}. {mark} {k:<30} = {val_str:<14} {def_str}")
+            print()
+            choice = input(c("  > ", Color.BOLD)).strip().lower()
+            if choice in ("b", "back", ""):
+                return
+            if choice == "r":
+                for k in keys:
+                    g[k] = _DEFAULT_TUNING[k]
+                self.cfg.dev_tuning_overrides = get_tuning_overrides() or None
+                print(c("  ✓ Group reset to defaults", Color.GREEN))
+                time.sleep(0.4)
+                continue
+            try:
+                idx = int(choice) - 1
+                if not (0 <= idx < len(keys)):
+                    continue
+            except ValueError:
+                continue
+            key = keys[idx]
+            default = _DEFAULT_TUNING[key]
+            target_type = type(default)
+            raw = input(f"  New value for {key} [{g[key]!r}] (blank = keep, 'default' = reset): ").strip()
+            if raw == "":
+                continue
+            if raw.lower() == "default":
+                g[key] = default
+            else:
+                try:
+                    g[key] = target_type(raw)
+                except ValueError:
+                    print(c(f"  ✗ expected {target_type.__name__}", Color.RED))
+                    time.sleep(0.6)
+                    continue
+            self.cfg.dev_tuning_overrides = get_tuning_overrides() or None
+
+    def _dev_set_any_constant(self):
+        clear_screen()
+        self.banner()
+        print(c("  [DEV] Set Arbitrary Tuning Constant", Color.BOLD, Color.YELLOW))
+        print(c("  Type KEY=VALUE (e.g. OLR_B=2.15 or MAX_LAKES=20). Blank to cancel.", Color.GREY))
+        print()
+        raw = input(c("  > ", Color.BOLD)).strip()
+        if not raw or "=" not in raw:
+            return
+        k, v = [s.strip() for s in raw.split("=", 1)]
+        if k not in _DEFAULT_TUNING:
+            print(c(f"  ✗ unknown constant '{k}'", Color.RED))
+            self._pause()
+            return
+        target_type = type(_DEFAULT_TUNING[k])
+        try:
+            globals()[k] = target_type(v)
+            self.cfg.dev_tuning_overrides = get_tuning_overrides() or None
+            print(c(f"  ✓ {k} = {globals()[k]!r}", Color.GREEN))
+        except ValueError:
+            print(c(f"  ✗ expected {target_type.__name__}", Color.RED))
+        self._pause()
+
+    def _dev_inspect_json(self):
+        clear_screen()
+        self.banner()
+        print(c("  [DEV] Raw PlanetConfig JSON (+ tuning overrides)", Color.BOLD, Color.YELLOW))
+        print()
+        print(self.cfg.to_json())
+        print()
+        self._pause()
+
+    def _dev_set_any_field(self):
+        clear_screen()
+        self.banner()
+        print(c("  [DEV] Edit Any PlanetConfig Field", Color.BOLD, Color.YELLOW))
+        print(c("  Enter FIELD=VALUE (JSON values allowed, e.g. dev_print_mem=true).", Color.GREY))
+        print()
+        valid = {f.name: f.type for f in fields(PlanetConfig)}
+        for name in sorted(valid):
+            print(f"    {c(name, Color.CYAN):<26} = {getattr(self.cfg, name)!r}")
+        print()
+        raw = input(c("  > ", Color.BOLD)).strip()
+        if not raw or "=" not in raw:
+            return
+        k, v_str = [s.strip() for s in raw.split("=", 1)]
+        if k not in valid:
+            print(c(f"  ✗ unknown field '{k}'", Color.RED))
+            self._pause()
+            return
+        try:
+            val = json.loads(v_str)
+        except json.JSONDecodeError:
+            val = v_str
+        setattr(self.cfg, k, val)
+        if k == "dev_tuning_overrides" and isinstance(val, dict):
+            apply_tuning_overrides(val)
+        print(c(f"  ✓ cfg.{k} = {getattr(self.cfg, k)!r}", Color.GREEN))
+        self._pause()
+
+    def _dev_python_repl(self):
+        """Drop into an interactive Python console with cfg, globals, and helpers bound."""
+        import code
+        clear_screen()
+        print(c("  [DEV] Interactive Python REPL", Color.BOLD, Color.YELLOW))
+        print(c("  Locals: cfg, PRESETS, PROJECTIONS, get_tuning_overrides, reset_tuning_defaults", Color.GREY))
+        print(c("  Type exit() or Ctrl-D to return to the TUI.", Color.GREY))
+        print()
+        ns = {
+            "cfg": self.cfg,
+            "PRESETS": PRESETS,
+            "PROJECTIONS": PROJECTIONS,
+            "get_tuning_overrides": get_tuning_overrides,
+            "apply_tuning_overrides": apply_tuning_overrides,
+            "reset_tuning_defaults": reset_tuning_defaults,
+            "np": np,
+        }
+        code.interact(banner="", local=ns)
+
+    def _dev_env_check(self):
+        clear_screen()
+        self.banner()
+        print(c("  [DEV] Module & Environment Check", Color.BOLD, Color.YELLOW))
+        print()
+        print(f"  Python         : {sys.version.split()[0]} ({sys.executable})")
+        print(f"  Platform       : {sys.platform}")
+        rss = _rss_mb()
+        print(f"  Current RSS    : {f'{rss:.1f} MB' if rss is not None else 'n/a'}")
+        print(f"  CWD            : {os.getcwd()}")
+        print()
+        print(c("  Optional / sibling modules:", Color.BOLD))
+        for mod in ("numpy", "PIL", "scipy", "trimesh", "geotime", "climate", "fauna", "geopolitics", "diurnal_weather"):
+            try:
+                __import__(mod)
+                status = c("OK", Color.GREEN)
+            except Exception as e:
+                status = c(f"MISSING ({type(e).__name__}: {e})", Color.RED)
+            print(f"    {mod:<18} {status}")
+        print()
+        self._pause()
+
+    def dev_menu(self):
+        """Full open Developer Workbench preserving the TUI aesthetic."""
+        self.cfg.dev_mode = True
+        group_names = list(_TUNING_GROUPS.keys())
+        while True:
+            clear_screen()
+            self.banner()
+            ov = get_tuning_overrides()
+            print(c("  Developer Workbench", Color.BOLD, Color.YELLOW))
+            print(c(f"  Active tuning overrides: {len(ov)}", Color.GREY))
+            print()
+            print(c("  Experimental modules", Color.BOLD))
+            dw_on = (self.cfg.enable_weather or self.cfg.diurnal_frames > 0
+                     or self.cfg.civil_date is not None or self.cfg.civil_hour is not None)
+            print(f"   1. Diurnal weather & clouds  : {'ON' if dw_on else 'off'} (frames={self.cfg.diurnal_frames}, w={self.cfg.weather_width})")
+            print(f"   2. Geologic time             : {'off' if self.cfg.geo_age_myr is None and self.cfg.timelapse_frames <= 0 else f'age={self.cfg.geo_age_myr} Myr, tl={self.cfg.timelapse_frames}'}")
+            print(f"   3. Geopolitical simulation   : {'ON' if self.cfg.enable_geopolitics else 'off'}")
+            print()
+            print(c("  Runtime / debug flags", Color.BOLD))
+            print(f"   4. Print RSS memory/stage    : {'yes' if self.cfg.dev_print_mem else 'no'}")
+            print(f"   5. Auto-dump config JSON     : {'yes' if self.cfg.dev_dump_config else 'no'}")
+            print(f"   6. Keep timelapse frames     : {'yes' if self.cfg.dev_keep_intermediates else 'no'}")
+            print(f"   7. Skip gc.collect()         : {'yes' if self.cfg.dev_skip_gc else 'no'}")
+            print()
+            print(c("  Physics & solver tuning constants", Color.BOLD))
+            for idx, name in enumerate(group_names, 8):
+                cnt = sum(1 for k in _TUNING_GROUPS[name] if k in ov)
+                badge = c(f" ({cnt} modified)", Color.YELLOW) if cnt else ""
+                print(f"  {idx:2d}. {name:<26}{badge}")
+            print(f"  14. Set any constant (KEY=VAL)")
+            print(f"  15. Reset ALL tuning constants to defaults")
+            print()
+            print(c("  Open inspection / power tools", Color.BOLD))
+            print(f"  16. Inspect raw config JSON")
+            print(f"  17. Edit any PlanetConfig field (FIELD=VAL)")
+            print(f"  18. Module & environment check")
+            print(f"  19. Open interactive Python REPL")
+            print(f"  20. Turn developer mode OFF and return")
+            print(f"   b. Back to main menu")
+            print()
+            choice = input(c("  > ", Color.BOLD)).strip().lower()
+            try:
+                if choice in ("b", "back", ""):
+                    return
+                elif choice == "1":
+                    self._edit_diurnal_weather()
+                elif choice == "2":
+                    self._edit_choice("18")
+                elif choice == "3":
+                    self._edit_choice("16")
+                elif choice == "4":
+                    self.cfg.dev_print_mem = not self.cfg.dev_print_mem
+                elif choice == "5":
+                    self.cfg.dev_dump_config = not self.cfg.dev_dump_config
+                elif choice == "6":
+                    self.cfg.dev_keep_intermediates = not self.cfg.dev_keep_intermediates
+                elif choice == "7":
+                    self.cfg.dev_skip_gc = not self.cfg.dev_skip_gc
+                elif choice.isdigit() and 8 <= int(choice) < 8 + len(group_names):
+                    gname = group_names[int(choice) - 8]
+                    self._edit_tuning_group(gname, _TUNING_GROUPS[gname])
+                elif choice == "14":
+                    self._dev_set_any_constant()
+                elif choice == "15":
+                    if self._yesno("Reset ALL tuning constants to defaults?", default=False):
+                        reset_tuning_defaults()
+                        self.cfg.dev_tuning_overrides = None
+                        print(c("  ✓ All tuning constants reset", Color.GREEN))
+                        time.sleep(0.5)
+                elif choice == "16":
+                    self._dev_inspect_json()
+                elif choice == "17":
+                    self._dev_set_any_field()
+                elif choice == "18":
+                    self._dev_env_check()
+                elif choice == "19":
+                    self._dev_python_repl()
+                elif choice == "20":
+                    self.cfg.dev_mode = False
+                    return
+            except (EOFError, KeyboardInterrupt):
+                return
 
     def preset_menu(self):
         clear_screen()
@@ -2718,31 +2947,22 @@ class PlanetTUI:
         print(c("    _14_polished_map  combined render + legend + scale bar", Color.GREY))
         print(c("    _15..21           mineral deposit scores", Color.GREY))
         print(c("    _22_resources     all deposits over faded terrain", Color.GREY))
+        print(c("    _23_clouds        diurnal cloud cover (when weather enabled)", Color.GREY))
+        print(c("    _24_satellite     diurnal satellite view / _24_diurnal_XX frames", Color.GREY))
         print(c("    _26_fauna         tameable-animal founding sites + ranges (+ _fauna.json)", Color.GREY))
         print(c("    _latlon.npz       lon/lat grid (when --output-latlon)", Color.GREY))
+        print()
+        print(c("  Developer Mode", Color.BOLD, Color.YELLOW))
+        print("   Press [D] in the main menu (or item 20 in Edit Configuration)")
+        print("   to unlock the Developer Workbench: diurnal weather controls,")
+        print("   live physics/solver tuning constants, arbitrary KEY=VAL overrides,")
+        print("   RSS memory profiling, raw JSON inspection, and an inline Python REPL.")
         print()
         print(c("  Projections", Color.BOLD))
         print("   Use menu 10 (or --projection NAME) to render all maps in a")
         print("   different projection. Available:")
         for name, entry in PROJECTIONS.items():
             print(f"     {c(name, Color.CYAN):<20} {c(entry['desc'], Color.GREY)}")
-        print()
-        print(c("  Masks & lat/lon", Color.BOLD))
-        print("   •  --land-mask   writes {prefix}_00_land_mask.png (white=land).")
-        print("   •  --ocean-mask  writes {prefix}_00_ocean_mask.png (white=ocean).")
-        print("      Masks are reprojected with nearest-neighbour so they stay")
-        print("      perfectly binary in every projection.")
-        print("   •  --graticule DEG adds lat/lon lines and edge labels.")
-        print("   •  --output-latlon writes {prefix}_latlon.npz containing")
-        print("      lon, lat, and valid arrays (radians) for the projected map.")
-        print()
-        print(c("  Tips", Color.BOLD))
-        print("   •  The seed determines every random choice. Re-run with the")
-        print("      same seed to reproduce a planet exactly.")
-        print("   •  Presets from 'tiny' to 'epic' control resolution and")
-        print("      plate count; higher presets take more memory and time.")
-        print("   •  Land fraction is measured against the *final*, post-")
-        print("      erosion altitude distribution, not the raw one.")
         self._pause()
 
     def run(self):
@@ -2758,6 +2978,12 @@ class PlanetTUI:
                 self.edit_menu()
             elif choice in ("p", "preset", "3"):
                 self.preset_menu()
+            elif choice == "d":
+                if self.cfg.dev_mode:
+                    self.dev_menu()
+                else:
+                    self.cfg.dev_mode = True
+                    self.dev_menu()
             elif choice in ("l", "load", "4"):
                 self.load_json()
             elif choice in ("s", "save", "5"):
@@ -2777,7 +3003,8 @@ class PlanetTUI:
         print()
         if not self._yesno("Proceed?", default=True):
             return
-        progress = Progress(enabled=self.cfg.show_progress)
+        progress = Progress(enabled=self.cfg.show_progress,
+                            print_mem=self.cfg.dev_print_mem)
         t0 = time.time()
         try:
             result = run_generation(self.cfg, progress)
@@ -2803,7 +3030,6 @@ class PlanetTUI:
         print(f"   Prefix          {self.cfg.output_prefix}")
         print()
 
-        # Per-stage breakdown table
         if result["runtime"]:
             print(c("   Per-stage timings:", Color.GREY))
             slowest = max(t for _, t in result["runtime"])
@@ -2813,7 +3039,6 @@ class PlanetTUI:
                 print(f"     {name:<24} {bar}  {t:>6.2f}s")
             print()
 
-        # Try to auto-open the polished map for immediate gratification
         polished = os.path.join(os.getcwd(),
                                 f"{self.cfg.output_prefix}_14_polished_map.png")
         if self.cfg.gen_polished and os.path.isfile(polished):
@@ -2833,6 +3058,7 @@ def build_argparser() -> argparse.ArgumentParser:
         epilog=(
             "examples:\n"
             "  planet.py                       launch the interactive TUI\n"
+            "  planet.py --dev-mode            launch the TUI with Developer Mode ON\n"
             "  planet.py --preset medium       generate with a preset\n"
             "  planet.py --quick               fastest preset\n"
             "  planet.py -W 2000 -H 1000 --seed 42\n"
@@ -2896,8 +3122,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--glb-relief", type=float, default=None, metavar="FRAC",
                    help="Peak terrain relief as a fraction of the sphere radius (default 0.045).")
     p.add_argument("--geopolitics", action="store_true",
-                   help="Run the agent-based geopolitical simulation (polities, wars, trade, "
-                        "culture) on top of the generated world.")
+                   help="Run the agent-based geopolitical simulation.")
     p.add_argument("--provinces", type=int, default=None, metavar="N",
                    help="Number of provinces for --geopolitics (default 220).")
     p.add_argument("--polities", type=int, default=None, metavar="N",
@@ -2905,31 +3130,37 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--history-years", type=int, default=None, metavar="N",
                    help="Simulated years of history for --geopolitics (default 900).")
     p.add_argument("--climate-passes", type=int, default=None, metavar="N",
-                   help="Coupled climate iterations (temperature <-> wind <-> currents); "
-                        "default 5. More passes converge further but run slower.")
+                   help="Coupled climate iterations (default 5).")
     p.add_argument("--age", type=float, default=None, metavar="MYR",
-                   help="Geologic time: show this seed at an age in million years relative to its "
-                        "present (negative = the past, positive = the future). Plates drift, "
-                        "continents ride with them and mountain belts form and erode.")
+                   help="Geologic time: age in million years relative to present.")
     p.add_argument("--timelapse", type=int, default=None, metavar="N",
-                   help="Render N frames stepping through geologic time (starting at --age, default 0) "
-                        "plus an animated GIF.")
+                   help="Render N frames stepping through geologic time + GIF.")
     p.add_argument("--age-step", type=float, default=None, metavar="MYR",
-                   help="Myr between --timelapse frames (default 50; negative runs backwards).")
+                   help="Myr between --timelapse frames (default 50).")
     p.add_argument("--date", default=None, metavar="MM-DD|DOY",
                    help="Calendar date ('06-21') or day of year (1–365) for civil-time rendering.")
     p.add_argument("--hour", type=float, default=None, metavar="H",
-                   help="Prime-meridian civil solar hour (0.0–24.0, default 12.0) for diurnal/weather snapshot.")
+                   help="Prime-meridian civil solar hour (0.0–24.0, default 12.0).")
     p.add_argument("--diurnal-timelapse", type=int, default=None, metavar="N",
-                   help="Render N frames across a 24-hour day (plus an animated GIF) with live clouds & day/night.")
+                   help="Render N frames across a 24-hour day (plus an animated GIF).")
     p.add_argument("--weather", action="store_true",
-                   help="Run prognostic shallow-water weather & cloud model and emit satellite/cloud renders.")
+                   help="Run prognostic shallow-water weather & cloud model.")
     p.add_argument("--weather-width", type=int, default=None, metavar="PX",
-                   help="Atmospheric weather grid width in pixels (default 1024; 0 = full map width W).")
+                   help="Atmospheric weather grid width in pixels (default 1024; 0 = full W).")
     p.add_argument("--weather-spinup", type=float, default=None, metavar="HOURS",
                    help="Simulated hours of weather/cyclone spin-up before rendering (default 48).")
     p.add_argument("--no-fauna", action="store_true",
                    help="Skip the tameable-animal resource layer.")
+    p.add_argument("--dev-mode", action="store_true",
+                   help="Enable developer mode (opens full tuning/debug workbench in TUI).")
+    p.add_argument("--dev-print-mem", action="store_true",
+                   help="Print current process RSS memory next to each stage timing.")
+    p.add_argument("--dev-dump-config", action="store_true",
+                   help="Automatically write {prefix}_config.json after generation.")
+    p.add_argument("--dev-keep-intermediates", action="store_true",
+                   help="Keep intermediate PNGs created during geologic timelapses.")
+    p.add_argument("--dev-skip-gc", action="store_true",
+                   help="Skip explicit gc.collect() before reprojection.")
     p.add_argument("--list-projections", action="store_true",
                    help="List available projections and exit.")
     p.add_argument("--list-presets", action="store_true",
@@ -2942,7 +3173,6 @@ def build_argparser() -> argparse.ArgumentParser:
 def cfg_from_args(args) -> PlanetConfig:
     cfg = PlanetConfig()
 
-    # Precedence: defaults < --config < preset < explicit flags.
     if args.config:
         with open(args.config) as f:
             cfg = PlanetConfig.from_dict(json.load(f))
@@ -2999,6 +3229,11 @@ def cfg_from_args(args) -> PlanetConfig:
             cfg.geo_age_myr = 0.0
     if args.age_step is not None:       cfg.timelapse_step_myr = args.age_step
     if args.no_fauna:                   cfg.gen_fauna = False
+    if args.dev_mode:                   cfg.dev_mode = True
+    if args.dev_print_mem:              cfg.dev_print_mem = True
+    if args.dev_dump_config:            cfg.dev_dump_config = True
+    if args.dev_keep_intermediates:     cfg.dev_keep_intermediates = True
+    if args.dev_skip_gc:                cfg.dev_skip_gc = True
     if args.ortho_center:
         try:
             lat_s, lon_s = args.ortho_center.split(",")
@@ -3011,11 +3246,6 @@ def cfg_from_args(args) -> PlanetConfig:
 
 
 def run_timelapse(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
-    """Render `cfg.timelapse_frames` frames of the same seed at stepped geologic
-    ages, then stitch the biome maps into an animated GIF labelled with each
-    frame's age. Per-frame work is trimmed to terrain + climate + biomes (no
-    resources, animals, geopolitics, GLB or polished map); each frame keeps its
-    altitude and biome PNG."""
     import dataclasses
     from PIL import ImageDraw
     import geotime
@@ -3045,7 +3275,7 @@ def run_timelapse(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
         res = generate_planet(fcfg, Progress(enabled=False))
         keep = {f"{fcfg.output_prefix}_01_altitude.png", f"{fcfg.output_prefix}_08_biomes.png"}
         for pth in res["written"]:
-            if pth in keep:
+            if cfg.dev_keep_intermediates or pth in keep:
                 written.append(pth)
             elif os.path.isfile(pth):
                 os.remove(pth)
@@ -3068,19 +3298,17 @@ def run_timelapse(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
 
 
 def run_generation(cfg: PlanetConfig, progress: Progress) -> Dict[str, Any]:
-    """Single planet, or a geologic-time time-lapse when cfg.timelapse_frames > 0."""
     if cfg.timelapse_frames > 0:
         return run_timelapse(cfg, progress)
     return generate_planet(cfg, progress)
 
 
 def run_cli(cfg: PlanetConfig, assume_yes: bool) -> int:
-    # Sanity-check inputs
     if not (0.05 <= cfg.land_fraction <= 0.95):
         print(c("error: --land-fraction must be between 0.05 and 0.95", Color.RED))
         return 2
-    if not (2 <= cfg.num_plates <= 40):
-        print(c("error: --plates must be between 2 and 40", Color.RED))
+    if not (2 <= cfg.num_plates <= (120 if cfg.dev_mode else 40)):
+        print(c("error: --plates must be between 2 and 40 (or 120 in --dev-mode)", Color.RED))
         return 2
     if not (0.0 <= cfg.tilt_deg <= 90.0):
         print(c("error: --tilt must be between 0 and 90", Color.RED))
@@ -3112,7 +3340,7 @@ def run_cli(cfg: PlanetConfig, assume_yes: bool) -> int:
             print("Aborted.")
             return 1
 
-    progress = Progress(enabled=cfg.show_progress)
+    progress = Progress(enabled=cfg.show_progress, print_mem=cfg.dev_print_mem)
     t0 = time.time()
     try:
         result = run_generation(cfg, progress)
@@ -3166,19 +3394,17 @@ def main(argv=None) -> int:
         print(PlanetConfig().to_json())
         return 0
 
-    # No args at all + a TTY → interactive TUI.
-    if len(sys.argv) == 1 and is_interactive():
+    # No args at all (or only --dev-mode) + a TTY → interactive TUI.
+    if (len(sys.argv) == 1 or (len(sys.argv) == 2 and sys.argv[1] == "--dev-mode")) and is_interactive():
         try:
-            PlanetTUI().run()
+            PlanetTUI(PlanetConfig(dev_mode=args.dev_mode)).run()
         except KeyboardInterrupt:
             print(c("\nInterrupted.", Color.GREY))
         return 0
 
-    # No args and no terminal (e.g. double-clicked) → open the TUI in one.
     if len(sys.argv) == 1 and relaunch_in_terminal():
         return 0
 
-    # Otherwise: CLI path.
     try:
         cfg = cfg_from_args(args)
     except (OSError, json.JSONDecodeError) as e:
